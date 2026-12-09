@@ -1,0 +1,162 @@
+# Default configuration for poly-rfq-maker ($50,000 initial capital)
+# Note: Raw wire archival (RFQ WS + CLOB WS) and all normalized tables are ALWAYS recorded
+# unconditionally so no market data is ever lost due to misconfigured capture flags.
+
+[feeds]
+rfq_ws_url = "wss://combos-rfq-gateway-quoter.polymarket.com/ws/rfq"
+clob_ws_url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+combos_rest_url = "https://combos-rfq-api.polymarket.com"
+requester_rest_url = "https://combos-rfq-gateway-requester-api.polymarket.com"
+clob_rest_url = "https://clob.polymarket.com"
+gamma_rest_url = "https://gamma-api.polymarket.com"
+data_api_url = "https://data-api.polymarket.com"
+collateral_return_url = "https://combos-rfq-collateral-return.polymarket.com"
+relayer_url = "https://relayer-v2.polymarket.com"
+polygon_rpc_url = "https://polygon-bor-rpc.publicnode.com"
+
+rfq_ws_connections = 1
+rfq_ws_auth_timeout_s = 30.0
+rfq_ws_idle_timeout_s = 110.0
+clob_ws_ping_interval_s = 10.0
+clob_ws_subscribe_batch_size = 200
+clob_ws_tokens_per_socket = 1000
+clob_ws_max_sockets = 12
+clob_ws_max_tracked_legs = 12000
+catalog_refresh_interval_s = 300.0
+settlement_poll_interval_s = 120.0
+snapshot_emit_interval_s = 15.0
+reconnect_min_backoff_s = 1.0
+reconnect_max_backoff_s = 30.0
+seen_rfq_cache_max = 50000
+telemetry_interval_s = 15.0
+
+# Anti-bot requester filter: >5 req/min -> exponential ban growing up to 3 days (259200s)
+bot_filter_enabled = true
+bot_filter_max_requests_per_min = 5
+bot_filter_window_s = 60.0
+bot_filter_initial_ban_s = 300.0
+bot_filter_backoff_base = 2.0
+bot_filter_max_ban_s = 259200.0
+bot_filter_max_tracked_requesters = 50000
+bot_filter_state_file = "requester_bot_bans.json"
+bot_filter_autosave_interval_s = 2.0
+
+[storage]
+data_dir = "data"
+rotate_minutes = 5
+batch_rows = 8192
+zstd_level = 3
+min_free_gib = 5.0
+worker_poll_interval_s = 5.0
+disk_check_interval_s = 30.0
+close_grace_seconds = 20.0
+
+[pricing]
+prob_clip_eps = 0.0001
+max_leg_stale_ms_live_sports = 15000.0
+max_leg_stale_ms_default = 60000.0
+max_leg_spread_reject = 0.25
+vwap_depth_primary_usd = 100.0
+vwap_depth_secondary_usd = 250.0
+thin_book_depth_usd = 50.0
+thin_book_prior_shrink = 0.05
+
+# Adjustment waterfall parameters
+base_margin_bps = 120.0
+corr_uncertainty_mult = 1.0
+leg_staleness_penalty_bps_per_s = 0.8
+adverse_selection_base_bps = 25.0
+adverse_selection_jump_mult = 0.50
+adverse_selection_same_event_bps = 45.0
+adverse_selection_size_ref_usd = 500.0
+adverse_selection_size_bps = 20.0
+annual_capital_hurdle_rate = 0.18
+default_days_to_expiry = 3.0
+min_quote_size_shares = 5.0
+min_expected_edge_bps = 20.0
+buy_safety_cap_e6 = 909090
+min_bid_e6 = 1000
+reject_duplicate_legs = true
+duplicate_corr_threshold = 0.98
+duplicate_title_jaccard = 0.90
+
+[correlation]
+bar_interval_s = 300
+max_bars_per_leg = 288
+ewma_halflife_bars = 36.0
+shrinkage_n0 = 24.0
+prior_uncertainty_sigma = 0.20
+min_corr_uncertainty = 0.03
+max_corr_uncertainty = 0.30
+vol_uncertainty_ref = 0.12
+min_eigenvalue = 1e-6
+sobol_samples = 4096
+sobol_seed = 42
+copula_family = "gaussian"
+student_t_df = 5.0
+corr_shock = 0.0
+mode = "shrinkage"
+
+# Layer A structural prior table
+prior_sports_ml_spread_same = 0.75
+prior_sports_ml_spread_opp = -0.75
+prior_sports_ml_total = 0.15
+prior_sports_btts_total = 0.70
+prior_sports_same_game_totals = 0.60
+prior_sports_prop_team_win = 0.35
+prior_sports_same_game_default = 0.22
+prior_crypto_same_asset_ladder = 0.85
+prior_crypto_same_asset_other = 0.55
+prior_politics_same_event = 0.40
+prior_same_event_default = 0.30
+prior_shared_theme_max = 0.30
+prior_shared_theme_min = 0.10
+
+[risk]
+initial_capital_usd = 50000.0
+pending_reserve_factor = 1.0
+single_combo_max_loss_usd = 2500.0
+single_leg_max_exposure_usd = 3500.0
+event_cluster_max_exposure_usd = 5000.0
+portfolio_var99_limit_usd = 10000.0
+min_free_cash_usd = 5000.0
+max_concurrent_pending = 15
+max_pending_locked_usd = 10000.0
+session_loss_stop_usd = 2500.0
+
+var_mc_draws = 5000
+var_mc_seed = 1337
+skew_gamma = 0.015
+widen_u_start = 0.30
+widen_u_partial = 0.70
+widen_max_add = 0.04
+
+[execution]
+min_deadline_slack_ms = 40.0
+default_eval_latency_ms = 12.0
+quote_rate_per_s = 20.0
+quote_burst = 40.0
+cancel_rate_per_s = 30.0
+cancel_burst = 60.0
+last_look_window_s = 3600.0
+last_look_decline_warn_rate = 0.10
+last_look_decline_hard_rate = 0.14
+last_look_adverse_move_bps = 150.0
+worker_threads = 4
+kill_file_path = "KILL"
+lock_file_path = "poly_rfq_live.lock"
+
+[backtest]
+fill_model = "empirical_rfq_trade"
+eval_latency_ms = 15.0
+network_rtt_ms = 0.0
+network_jitter_p95_ms = 0.0
+book_propagation_delay_ms = 0.0
+baseline_flat_margin_bps = 150.0
+enable_last_look = false
+last_look_delay_ms = 3500.0
+logistic_spread_scale = 0.015
+logistic_base_abandon_rate = 0.25
+bootstrap_resamples = 500
+bootstrap_block_size = 10
+winners_curse_gap_threshold = 0.03

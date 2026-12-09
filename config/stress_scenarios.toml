@@ -1,0 +1,89 @@
+# Correlation, copula tail-dependence, and latency stress presets for backtest sweeps
+
+[correlation_scenarios.naive_independent]
+label = "Naive Independent (rho=0)"
+mode = "independent"
+copula_family = "gaussian"
+corr_shock = 0.0
+
+[correlation_scenarios.structural_prior_only]
+label = "Structural Prior Only"
+mode = "prior_only"
+copula_family = "gaussian"
+corr_shock = 0.0
+
+[correlation_scenarios.shrinkage_default]
+label = "Shrinkage Copula (Default)"
+mode = "shrinkage"
+copula_family = "gaussian"
+corr_shock = 0.0
+
+[correlation_scenarios.corr_shock_minus_15]
+label = "Correlation Shock (rho - 0.15)"
+mode = "shrinkage"
+copula_family = "gaussian"
+corr_shock = -0.15
+
+[correlation_scenarios.corr_shock_plus_15]
+label = "Correlation Shock (rho + 0.15)"
+mode = "shrinkage"
+copula_family = "gaussian"
+corr_shock = 0.15
+
+[correlation_scenarios.corr_shock_plus_30]
+label = "Correlation Shock (rho + 0.30)"
+mode = "shrinkage"
+copula_family = "gaussian"
+corr_shock = 0.30
+
+[correlation_scenarios.student_t_df5]
+label = "Student-t Fat-Tail Copula (df=5)"
+mode = "shrinkage"
+copula_family = "student_t"
+student_t_df = 5.0
+corr_shock = 0.0
+
+[latency_scenarios]
+eval_latencies_ms = [10.0, 100.0, 250.0, 380.0, 420.0]
+
+# Regional deployment latency sweep vs. Polymarket primary matching region (AWS eu-west-2 London)
+# Models round-trip network RTT, tail jitter (p95), local pricing+signing eval, and one-way CLOB feed lag.
+[regional_latency_scenarios.local_colo]
+label = "Local / Co-located (eu-west-2 AZ)"
+region = "eu-west-2-colo"
+network_rtt_ms = 4.0
+network_jitter_p95_ms = 2.0
+eval_latency_ms = 12.0
+book_propagation_delay_ms = 2.0
+
+[regional_latency_scenarios.london]
+label = "London (eu-west-2 Public / CF)"
+region = "eu-west-2"
+network_rtt_ms = 18.0
+network_jitter_p95_ms = 12.0
+eval_latency_ms = 15.0
+book_propagation_delay_ms = 9.0
+
+[regional_latency_scenarios.us_east]
+label = "US-East (us-east-1 Virginia)"
+region = "us-east-1"
+network_rtt_ms = 85.0
+network_jitter_p95_ms = 25.0
+eval_latency_ms = 15.0
+book_propagation_delay_ms = 42.5
+
+[regional_latency_scenarios.tokyo]
+label = "Tokyo (ap-northeast-1)"
+region = "ap-northeast-1"
+network_rtt_ms = 235.0
+network_jitter_p95_ms = 55.0
+eval_latency_ms = 15.0
+book_propagation_delay_ms = 117.5
+
+[regional_latency_scenarios.tokyo_congested]
+label = "Tokyo Tail / Congested Peak"
+region = "ap-northeast-1-tail"
+network_rtt_ms = 315.0
+network_jitter_p95_ms = 125.0
+eval_latency_ms = 20.0
+book_propagation_delay_ms = 157.5
