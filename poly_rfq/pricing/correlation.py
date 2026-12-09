@@ -391,6 +391,43 @@ class StructuralPairResult:
     )
 
 
+_DEADLINE_RE = re.compile(r"\b(?:by|through|before|on|in)\b", re.IGNORECASE)
+_DAY_NUM_RE = re.compile(r"\b\d{1,2}(?:st|nd|rd|th)?\b")
+
+
+def _is_nested_deadline_pair(a: LegMeta, b: LegMeta) -> bool:
+    """Detect same-event nested deadline questions (A: 'X by Date 1' subset of B: 'X by Date 2')."""
+    if not (a.title and b.title) or a.title.strip().lower() == b.title.strip().lower():
+        return False
+    if not (_DEADLINE_RE.search(a.title) and _DEADLINE_RE.search(b.title)):
+        return False
+    if not (
+        _RECURRENT_DATE_RE.search(a.title.lower()) and _RECURRENT_DATE_RE.search(b.title.lower())
+    ):
+        return False
+
+    def _stem(txt: str) -> set[str]:
+        s = _RECURRENT_DATE_RE.sub(" ", txt.lower())
+        s = _DAY_NUM_RE.sub(" ", s)
+        return {tok for tok in re.split(r"[^a-z0-9]+", s) if len(tok) > 1}
+
+    sa = _stem(a.title)
+    sb = _stem(b.title)
+    if len(sa) < 3 or len(sb) < 3:
+        return False
+    return (len(sa & sb) / len(sa | sb)) >= 0.85
+
+
+def _crypto_ladder_direction(meta: LegMeta) -> int:
+    """Return +1 for upside ('reach'/'above'/'>'), -1 for downside ('dip'/'below'/'<'), 0 otherwise."""
+    txt = f"{meta.title} {meta.slug}".lower()
+    if any(w in txt for w in ("dip", "below", "under", "drop", "fall", "less than")):
+        return -1
+    if any(w in txt for w in ("reach", "above", "over", "hit", "exceed", "more than")):
+        return 1
+    return 0
+
+
 def structural_pair_prior(
     a: LegMeta,
     b: LegMeta,
@@ -468,11 +505,20 @@ def structural_pair_prior(
                 )
             if sub_pair == {"moneyline", "spread"}:
                 if same_entity:
-                    rho = (
-                        corr_cfg.prior_sports_ml_spread_same
-                        if sign_prod > 0
-                        else corr_cfg.prior_sports_ml_spread_opp
-                    )
+                    spread_leg = a if a.subtype == "spread" else b
+                    if (
+                        sign_prod > 0
+                        and spread_leg.line_value is not None
+                        and spread_leg.line_value < 0
+                    ):
+                        # Favorite covering negative spread (-X.5) mathematically implies winning ML (A ⊂ B)
+                        rho = 0.95
+                    else:
+                        rho = (
+                            corr_cfg.prior_sports_ml_spread_same
+                            if sign_prod > 0
+                            else corr_cfg.prior_sports_ml_spread_opp
+                        )
                 elif a.entity and b.entity and a.entity != b.entity:
                     # Opposite teams in the same game: Team A win conflicts with Team B covering spread
                     rho = corr_cfg.prior_sports_ml_spread_opp * sign_prod
@@ -510,14 +556,28 @@ def structural_pair_prior(
 
         if cat == "crypto":
             if a.subtype == "strike" and b.subtype == "strike" and same_entity:
+                dir_a = _crypto_ladder_direction(a)
+                dir_b = _crypto_ladder_direction(b)
+                if dir_a != 0 and dir_a == dir_b and sign_prod > 0:
+                    # Same-direction price ladder (e.g. BTC dip $50k + BTC dip $46k): strict subset A ⊂ B
+                    return StructuralPairResult(prior_rho=0.95, relation="same_event")
+                if dir_a != 0 and dir_b != 0 and dir_a == -dir_b and sign_prod > 0:
+                    # Opposite-direction reach vs. dip within same period: negative correlation
+                    return StructuralPairResult(prior_rho=-0.45, relation="same_event")
                 return StructuralPairResult(
                     prior_rho=corr_cfg.prior_crypto_same_asset_ladder * sign_prod,
                     relation="same_event",
                 )
+            if _is_nested_deadline_pair(a, b):
+                return StructuralPairResult(prior_rho=0.96 * sign_prod, relation="same_event")
             return StructuralPairResult(
                 prior_rho=corr_cfg.prior_crypto_same_asset_other * sign_prod,
                 relation="same_event",
             )
+
+        # Nested same-event deadlines across politics, geopolitics, macro (A: by Date 1 ⊂ B: by Date 2)
+        if _is_nested_deadline_pair(a, b):
+            return StructuralPairResult(prior_rho=0.96 * sign_prod, relation="same_event")
 
         if cat == "politics":
             return StructuralPairResult(
@@ -764,8 +824,13 @@ class CorrelationEstimator:
             if gap <= 0 or gap > 3:
                 continue
             scale = 1.0 / math.sqrt(gap)
-            ra_list.append((map_a[cur_b] - map_a[prev_b]) * scale)
-            rb_list.append((map_b[cur_b] - map_b[prev_b]) * scale)
+            r_a = (map_a[cur_b] - map_a[prev_b]) * scale
+            r_b = (map_b[cur_b] - map_b[prev_b]) * scale
+            # Skip zero-information flat bars (Epps attenuation guard: neither leg traded/moved)
+            if abs(r_a) <= 1e-6 and abs(r_b) <= 1e-6:
+                continue
+            ra_list.append(r_a)
+            rb_list.append(r_b)
             age_bars = max(0, now_bar - cur_b)
             w_list.append(math.exp(-decay * age_bars))
 
@@ -787,8 +852,9 @@ class CorrelationEstimator:
         db = rb - mb
         var_a = float(np.dot(w_norm, da * da))
         var_b = float(np.dot(w_norm, db * db))
+        # When either leg has zero return variance, empirical correlation is undefined (n_eff=0)
         if var_a <= 1e-12 or var_b <= 1e-12:
-            return 0.0, n_eff, 0.0
+            return 0.0, 0.0, 0.0
 
         cov_ab = float(np.dot(w_norm, da * db))
         rho = float(np.clip(cov_ab / math.sqrt(var_a * var_b), -0.995, 0.995))

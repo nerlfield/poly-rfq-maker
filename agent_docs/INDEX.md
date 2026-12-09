@@ -23,7 +23,7 @@ This folder is structured so AI coding and research agents can quickly locate au
   - [`assets/operating_manual.md`](skills/effectual-research/assets/operating_manual.md) — template for tracking intent, means, streams, ideas, and ledger
 
 ## Critical Fast Facts (Always True)
-- **Combos Quoter WS:** `wss://combos-rfq-gateway-quoter.polymarket.com/ws/rfq` (send `auth` within 30s; echo protocol-level `PING` payload `b"rfq"` every 30s; 2-min idle close; `RequesterBotFilter` drops >5 req/min bot spam with exponential bans up to 72h before raw/normalized logging).
+- **Combos Quoter WS:** `wss://combos-rfq-gateway-quoter.polymarket.com/ws/rfq` (send `auth` within 30s; echo protocol-level `PING` payload `b"rfq"` every 30s; 2-min idle close; `RequesterBotFilter` drops >50 req/min bot spam with exponential bans up to 72h before raw/normalized logging).
 - **Combos REST APIs:** `https://combos-rfq-api.polymarket.com` (`GET /v1/rfq/combo-markets`, `POST /v1/maker/quotes`, `/quotes/cancel`, `/confirmations`); Requester API `https://combos-rfq-gateway-requester-api.polymarket.com/v1/requester/rfq/requests` (15/min cap per `maker_address`; requires Proxy=1, Safe=2, or Deposit=3 — rejects EOA=0).
 - **Windows:** `400 ms` quote competition (`submission_deadline`), `5–10 s` requester acceptance (`expires_at`), `1 s` Last Look (`confirm_by`, penalty if decline rate `> 15%` over 1h).
 - **Fees & Rebates:** Combos taker fee = `C * 0.05 * p * (1 - p)` regardless of underlying leg categories; maker fee = `0`; **Combos earn 0 maker weighted volume and 0 maker rebates**.

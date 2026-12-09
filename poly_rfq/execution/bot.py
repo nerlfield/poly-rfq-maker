@@ -125,7 +125,18 @@ async def run_bot(
             corr.record_settlement(st, leg_meta_map)
             portfolio.apply_settlement(st)
 
-    catalog_client = CatalogClient(cfg.feeds, catalog, on_settlement=on_settlement)
+    clob_holder: list[ClobMarketListener] = []
+
+    def on_leg_resolved_from_poll(pid: str, _outcome: float) -> None:
+        if clob_holder:
+            clob_holder[0].unsubscribe_position_ids([pid], mark_resolved=True)
+
+    catalog_client = CatalogClient(
+        cfg.feeds,
+        catalog,
+        on_settlement=on_settlement,
+        on_leg_resolved=on_leg_resolved_from_poll,
+    )
 
     def on_clob_market_resolved(_cond_id: str, event: dict[str, Any], recv_ts_ns: int) -> None:
         catalog_client.record_clob_market_resolved(event, recv_ts_ns)
@@ -136,6 +147,7 @@ async def run_bot(
         on_book_update=on_book_update,
         on_market_resolved=on_clob_market_resolved,
     )
+    clob_holder.append(clob_listener)
 
     paper_exec: PaperExecutor | None = None
     live_exec: LiveExecutor | None = None

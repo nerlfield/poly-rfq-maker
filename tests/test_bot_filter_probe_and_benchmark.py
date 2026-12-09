@@ -156,7 +156,11 @@ def test_requester_bot_filter_sliding_window_exp_backoff_cap_and_persistence(
     assert build_requester_bot_filter(fcfg, tmp_path) is None
     fcfg_on = FeedsConfig(bot_filter_enabled=True)
     bf_on = build_requester_bot_filter(fcfg_on, tmp_path)
-    assert bf_on is not None and bf_on.max_ban_s == pytest.approx(259_200.0)
+    assert (
+        bf_on is not None
+        and bf_on.max_requests_per_window == 50
+        and bf_on.max_ban_s == pytest.approx(259_200.0)
+    )
 
 
 async def test_rfq_ws_bot_filter_drops_before_raw_and_normalized_logging(tmp_path: Path) -> None:

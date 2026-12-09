@@ -9,7 +9,7 @@ Built in flat, readable **Python 3.11+** (plain `dataclasses`, pure functions, e
 ## Core Design Principles
 
 1. **One decision engine everywhere (`0.0` drift):** Historical replay (`ReplayEngine`), paper trading (`PaperExecutor`), and live execution (`LiveExecutor`) import and run the **exact same pure `QuoteEngine` and `RiskManager`** — verified by automated `0.0`-diff parity tests.
-2. **Decoupled, anti-bot-filtered, lossless ingestion:** Live Polymarket Combos Quoter WS + CLOB Market WS listeners stamp `recv_ts_ns` immediately, enforce **`RequesterBotFilter`** (sliding 60s window; `> 5 req/min` per `requestor_public_id` triggers exponentially growing bans up to 3 days / 72h persisted inside `data/`, dropping bot spam *before* raw/normalized logging or processing while preserving `RFQ_TRADE` fills), and archive all non-banned raw wire frames (redacting auth secrets/identities) + normalized tables to an unbuffered rotating JSONL spool. A separate OS process (`nice 10`) compacts closed 5-minute UTC buckets into Zstd-3 Parquet using atomic `.tmp -> os.replace()`, `.partial` crash-tail recovery, and a low-disk safety pause.
+2. **Decoupled, anti-bot-filtered, on-demand book ingestion:** Live Polymarket Combos Quoter WS + sharded CLOB Market WS listeners maintain hot L2 orderbooks in RAM, enforce **`RequesterBotFilter`** (sliding 60s window; `> 50 req/min` per `requestor_public_id` triggers exponentially growing bans up to 3 days / 72h persisted inside `data/`, dropping bot floods *before* logging or processing without losing active human bettors or `RFQ_TRADE` fills), archive all non-bot RFQ WS frames + `market_resolved` frames (redacting auth secrets), persist **on-demand** point-in-time `leg_snapshots` strictly on relevant events (`rfq_arrival`, `rfq_trade`, `market_resolved`, `settlement_poll`), and **automatically unsubscribe resolved tokens** from CLOB WS. A separate OS process (`nice 10`) compacts closed 5-minute UTC buckets into Zstd-3 Parquet using atomic `.tmp -> os.replace()`, `.partial` crash-tail recovery, and a low-disk safety pause.
 3. **Venue truth & competing-MM probing:** Exact 6-decimal `*_e6` integer rounding for all 4 Collateral/Inventory × BUY/SELL `ExchangeV3Order` modes, `0.90909` BUY safety cap, `0.05` Combos taker fee override, **0% maker rebates / 0 weighted volume on Combos**, multiplicative `0`/`1`/`0.5`/`LFMP` settlement, protocol-level `b"rfq"` WS ping/pong, Exchange v3 EIP-712 + **ERC-7739 Deposit Wallet (`signature_type=3`)** signing, plus a strictly **non-executing probe taker bot** (`poly_rfq/feeds/taker_probe.py`) staying `< 15/min` to sample competing MM quotes (`probe_quotes`) aligned with exact CLOB L2 leg books.
 4. **Forensic backtest honesty & regional latency:** Automated **zero-lookahead causal future-tamper tests** (`0.0` pre-cut diff when all post-cut books, RFQs, trades, and settlements are corrupted), `$1e-6` terminal cash conservation checks, block-bootstrap 95% confidence intervals, empirical `RFQ_TRADE` clearing match with winner's-curse diagnostics, **Three-Way Market Benchmarking** (Naive Multiplication vs. Improved Copula vs. `RFQ_TRADE` + `probe_quotes`), 7-scenario correlation + fat-tail sweeps, and **Regional Deployment Latency Sweeps** (Local Colo / London / US-East / Tokyo).
 5. **Works out of the box:** Connects seamlessly to live Polymarket endpoints with `.env` credentials (read-only recording by default), **and** includes a schema-identical deterministic synthetic dataset generator so any public reviewer can run the full pipeline, test suite, and all 3 Plotly notebooks without private API keys.
@@ -26,8 +26,8 @@ Built in flat, readable **Python 3.11+** (plain `dataclasses`, pure functions, e
                          ▼  (recv_ts_ns stamped immediately; auth secrets redacted)
   ┌──────────────────────────────────────────────────────────────────┐
   │ Process 1: scripts/run_listener.py (Read-Only Live Capture)      │
-  │ - Non-blocking asyncio WS loops + background Gamma leg resolver  │
-  │ - Unconditional raw + normalized rotating 5m UTC JSONL spool     │
+  │ - Non-blocking asyncio WS loops + auto-unsub on market_resolved  │
+  │ - On-demand book snapshots (RFQ/trade/resolve) -> 5m JSONL spool │
   └──────────────────────┬───────────────────────────────────────────┘
                          │ data/_live/<table>/*.jsonl
          ┌───────────────┴───────────────────────┐
@@ -98,6 +98,18 @@ Ignoring positive correlation (`rho = 0`) produces illusory expected edge (`+$69
 
 ---
 
+### 4. Official Polymarket 1-Minute Candles & Real 2026 Gamma Settlement Calibration (`notebooks/04_historical_1m_settlement_calibration.ipynb`)
+
+Using **strictly official Polymarket public APIs** (`gamma-api.polymarket.com/events?closed=true` + `clob.polymarket.com/prices-history?fidelity=1`, zero third-party archives or PMXT), we ingested **`110` resolved multi-market 2026 events (`539` legs across NBA, NFL, Soccer, Crypto, Politics, and Geopolitics; `2.51M` official 1-minute CLOB bars; `359` strictly pre-outcome combos)**:
+- **Proper Scoring Rules vs. Realized Gamma Settlements:** The 3-layer shrinkage copula improved overall Joint Log-Loss by **`-0.0211`** (95% event-clustered bootstrap CI **`[-0.0345, -0.0079]`**, strictly statistically significant) and Brier Skill Score by **`+3.18%`** (`+3.91%` at `15m` bars / `n0 = 48`), cutting `same_event` Log-Loss by **`8.2%`** (`0.4006 -> 0.3676`, realized `19.09%` vs. copula `19.16%`) while holding `cross_event_independent` control pairs at `0.00` spurious correlation.
+- **Two Real-Data Model Upgrades Unlocked:** (1) Dropping flat zero-move bars and undefined zero-variance pairs (`n_eff = 0`) eliminated discrete-tick **Epps Effect attenuation** that previously erased accurate structural priors on pre-game sports; (2) detecting **exact mathematical subset containment ($A \subset B$)** for nested geopolitical deadlines, same-direction crypto strike ladders, and favorite negative-spread + moneyline pairs nearly doubled overall Log-Loss lift.
+- **5-Month Real-Settlement `$50k` Correlation Sensitivity Sweep:** On the exact same 359 real 2026 resolved combos, Naive Independence (`rho = 0`) lost **`-$3,696.69`** (`-$9,053.53` max downswing, `$12,900.61` peak VaR99), whereas our calibrated models delivered **`+$1,872.05`** (Shrinkage Copula, `-64%` max downswing) to **`+$2,840.15`** (Structural Prior, `+$68.74` residual, `-75%` max downswing).
+
+![Official Polymarket 1m Candle & Gamma Settlement Calibration](docs/figures/04_historical_1m_copula_calibration.png)
+![Stratified Correlation Lift and Real 2026 Settled $50k Replay Sweep](docs/figures/04_historical_1m_settled_backtest.png)
+
+---
+
 ## Quickstart
 
 ### 1. Install (Python 3.11+)
@@ -113,7 +125,10 @@ python scripts/generate_synthetic_data.py --data-dir data/synthetic --n-rfqs 300
 # Run strictly causal backtest + full correlation & latency sensitivity sweeps
 python scripts/run_backtest.py --data-dir data/synthetic --stress-sweep
 
-# Run full pytest invariant suite (fixed-point, ERC-7739 signing, WS/Parquet recovery, zero-lookahead tamper test)
+# Pull official Polymarket 1m CLOB candles + resolved 2026 Gamma settlements & run causal calibration (zero API keys, zero PMXT)
+python scripts/ingest_polymarket_1m_history.py --data-dir data/historical_1m
+
+# Run full pytest invariant suite (fixed-point, ERC-7739 signing, WS/Parquet recovery, zero-lookahead tamper tests)
 pytest -v
 ```
 
@@ -151,14 +166,14 @@ python scripts/run_bot.py --mode live --i-understand-live --config config/defaul
 | Path | Responsibility |
 |---|---|
 | [`poly_rfq/fixed_point.py`](poly_rfq/fixed_point.py) | Exact `*_e6` integer math, 4 maker/taker amount modes, `0.90909` BUY cap, `0.05` taker fee, `0%` maker rebates, multiplicative `0/1/0.5/LFMP` settlement |
-| [`poly_rfq/feeds/`](poly_rfq/feeds/) | Live Polymarket Combos Quoter WS (`rfq_ws.py` with `RequesterBotFilter`), CLOB Market WS (`clob_ws.py`), Combos/Gamma/Data REST (`catalog.py`), and non-executing probe taker (`taker_probe.py`) |
+| [`poly_rfq/feeds/`](poly_rfq/feeds/) | Live Polymarket Combos Quoter WS (`rfq_ws.py` with `RequesterBotFilter`), CLOB Market WS (`clob_ws.py`), Combos/Gamma/Data REST (`catalog.py`), official 1m CLOB history + Gamma settlement ingestor (`history.py`), and non-executing probe taker (`taker_probe.py`) |
 | [`poly_rfq/storage/`](poly_rfq/storage/) | Explicit PyArrow schemas (`schemas.py`, including `probe_quotes`), auth-redacting rotating JSONL spool (`spool.py`), and separate Zstd-3 Parquet compactor (`parquet_worker.py`) |
 | [`poly_rfq/pricing/`](poly_rfq/pricing/) | Depth-weighted VWAP/microprice leg pricer (`leg_fair.py`), 3-layer causal correlation + Gaussian/Student-$t$ copula + implied $\hat{\rho}$ recovery + `RecurrentEventCorrelationTracker` (`correlation.py`), and pure `QuoteEngine` (`quoter.py`) |
 | [`poly_rfq/risk/`](poly_rfq/risk/) | `$50k` Executed + Pending portfolio accounting (`portfolio.py`), multi-level + Monte Carlo `VaR99` limits (`limits.py`), and Collateral Return netting (`collateral_return.py`) |
 | [`poly_rfq/execution/`](poly_rfq/execution/) | Exchange v3 EIP-712 + ERC-7739 signing & read-only `web3` preflight (`signing.py`), token buckets + 15%/1h Last Look guard + `RequesterBotFilter` (`rate_limit.py`), `PaperExecutor`, `LiveExecutor`, unified `bot.py` |
 | [`poly_rfq/backtest/`](poly_rfq/backtest/) | Strictly causal discrete-event `ReplayEngine` (streaming low-RAM Parquet loader), empirical `RFQ_TRADE` & logistic fill models, `BacktestReport` + 3-way market benchmark + regional latency & correlation sweeps (`metrics.py`), synthetic generator |
 | [`docs/RESEARCH_STRATEGY_SPEC.md`](docs/RESEARCH_STRATEGY_SPEC.md) | Quantitative research spec covering 4-surface scraping, anti-bot filtering, external 1s/bar historical archives, 3-way benchmarking, regional latency, and cross-category non-sports correlation roadmap |
-| [`notebooks/`](notebooks/) | Interactive Plotly research notebooks (`01_rfq_microstructure_eda.ipynb`, `02_pricing_and_correlation_analysis.ipynb`, `03_backtest_performance_and_risk.ipynb`) |
+| [`notebooks/`](notebooks/) | Interactive Plotly research notebooks (`01_rfq_microstructure_eda.ipynb`, `02_pricing_and_correlation_analysis.ipynb`, `03_backtest_performance_and_risk.ipynb`, `04_historical_1m_settlement_calibration.ipynb`) |
 | [`agent_docs/INDEX.md`](agent_docs/INDEX.md) | Curated AI-agent knowledge library covering exact venue endpoints, economics, infra learnings, and the Effectual Research method |
 
 ---

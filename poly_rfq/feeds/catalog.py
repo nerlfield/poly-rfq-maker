@@ -385,6 +385,9 @@ class MarketCatalog:
         while len(self._resolved_leg_outcomes) > self.max_resolved_legs:
             self._resolved_leg_outcomes.popitem(last=False)
 
+    def get_positions_for_condition(self, condition_id: str) -> list[str]:
+        return list(self._condition_to_positions.get(str(condition_id), ()))
+
     def get_leg_resolution(self, leg_position_id: str) -> float | None:
         return self._resolved_leg_outcomes.get(str(leg_position_id))
 
@@ -552,12 +555,14 @@ class CatalogClient:
         *,
         on_leg_metadata: Callable[[LegMeta, int], None] | None = None,
         on_settlement: Callable[[Settlement], None] | None = None,
+        on_leg_resolved: Callable[[str, float], None] | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.config = config
         self.catalog = catalog
         self.on_leg_metadata = on_leg_metadata
         self.on_settlement = on_settlement
+        self.on_leg_resolved = on_leg_resolved
         self._external_client = http_client is not None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(15.0, connect=10.0),
@@ -782,7 +787,10 @@ class CatalogClient:
                 markets = data.get("markets", []) if isinstance(data, dict) else []
                 for m in markets:
                     for pid, outcome in extract_gamma_resolution(m).items():
+                        was_new = self.catalog.get_leg_resolution(pid) is None
                         self.catalog.record_leg_resolution(pid, outcome)
+                        if was_new and self.on_leg_resolved is not None:
+                            self.on_leg_resolved(pid, outcome)
             except Exception as exc:
                 log.warning("Settlement poll batch failed: %s", exc)
                 await asyncio.sleep(0.2)

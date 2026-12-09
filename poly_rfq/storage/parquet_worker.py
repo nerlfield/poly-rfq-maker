@@ -418,66 +418,101 @@ def ingest_external_bar_archive(
     rfq_trade_rows: Sequence[dict[str, Any]] = (),
     bar_resolution_label: str = "external_bar",
     min_free_gib: float = 0.1,
+    zstd_level: int = 3,
 ) -> CompactionStats:
-    """Normalize external 1s/bar-level historical CLOB archives + Gamma settlements into Parquet.
+    """Normalize external 1s/1m/bar-level historical CLOB archives + Gamma settlements into Parquet.
 
-    Accepts minimal bar/snapshot rows (e.g., `leg_position_id`, `best_bid`, `best_ask`, and
-    `recv_ts_ns` or `ts_s` / `ts_ms`), automatically computing `vwap_mid_100`, `microprice`,
-    and `spread` when omitted so historical archives plug straight into `ReplayEngine`.
+    Writes directly into daily-partitioned Zstd-3 Parquet (`date=YYYY-MM-DD/part_ext_<hash>.parquet`)
+    using atomic `.tmp -> os.replace()` so multi-month historical datasets compact in seconds
+    without creating thousands of tiny 5-minute buckets.
     """
-    from poly_rfq.storage.spool import RotatingJsonlSpool
+    base = Path(data_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    stats = CompactionStats()
 
-    spool = RotatingJsonlSpool(
-        data_dir=data_dir,
-        rotate_minutes=5,
-        min_free_gib=min_free_gib,
-        writer_tag="ext_arch",
-        spool_subdir="_ext_ingest",
-    )
-    try:
-        for row in leg_metadata_rows:
-            rec = dict(row)
-            ts_ns = int(
-                rec.get("recv_ts_ns")
-                or (int(rec.get("ts_ms") or 0) * 1_000_000)
-                or (int(rec.get("ts_s") or 0) * 1_000_000_000)
-                or time.time_ns()
-            )
-            rec["recv_ts_ns"] = ts_ns
-            rec.setdefault("write_ts_ns", ts_ns)
-            rec.setdefault("outcome_side", "YES")
-            rec.setdefault("category", "other")
-            rec.setdefault("subtype", "binary")
-            rec.setdefault("direction_sign", 1)
-            rec.setdefault("tags_json", "[]")
-            rec.setdefault("combo_status", "enabled")
-            rec.setdefault("is_live", False)
-            rec.setdefault("half_split_prob", 0.0)
-            spool.write("leg_metadata", rec, ts_ns=ts_ns)
+    if shutil.disk_usage(base).free / (1024**3) < min_free_gib:
+        stats.paused_low_disk = True
+        return stats
 
-        for row in bar_snapshot_rows:
-            rec = dict(row)
-            ts_ns = int(
-                rec.get("recv_ts_ns")
-                or (int(rec.get("ts_ms") or 0) * 1_000_000)
-                or (int(rec.get("ts_s") or 0) * 1_000_000_000)
-                or (int(rec.get("exchange_ts_ms") or 0) * 1_000_000)
-            )
-            bid = rec.get("best_bid")
-            ask = rec.get("best_ask")
-            mid = rec.get("vwap_mid_100")
-            if mid is None and bid is not None and ask is not None:
-                mid = 0.5 * (float(bid) + float(ask))
-            elif mid is not None and (bid is None or ask is None):
-                sp = float(rec.get("spread") or 0.02)
-                bid = max(0.001, float(mid) - 0.5 * sp) if bid is None else float(bid)
-                ask = min(0.999, float(mid) + 0.5 * sp) if ask is None else float(ask)
-            spread = (
-                float(ask) - float(bid)
-                if (rec.get("spread") is None and bid is not None and ask is not None)
-                else rec.get("spread")
-            )
-            out_snap = {
+    def _date_str(ts_ns: int) -> str:
+        return datetime.fromtimestamp(ts_ns / 1e9, tz=UTC).strftime("%Y-%m-%d")
+
+    def _write_table_partitions(table_name: str, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        schema = TABLE_SCHEMAS[table_name]
+        by_day: dict[str, list[dict[str, Any]]] = {}
+        for rec in rows:
+            ts_ns = int(rec.get("recv_ts_ns") or 0)
+            day = _date_str(ts_ns) if ts_ns > 0 else "1970-01-01"
+            by_day.setdefault(day, []).append(rec)
+
+        root_kind = "raw" if table_name in RAW_TABLES else "normalized"
+        for day, day_rows in sorted(by_day.items()):
+            deduped, n_dups = _dedup_rows(day_rows, table_name, set())
+            stats.rows_deduped += n_dups
+            if not deduped:
+                continue
+            dest_dir = base / root_kind / table_name / f"date={day}"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            tag_hash = hashlib.blake2b(
+                f"{table_name}:{day}:{len(deduped)}:{time.time_ns()}".encode(),
+                digest_size=4,
+            ).hexdigest()
+            final_path = dest_dir / f"part_0000_ext_{tag_hash}.parquet"
+            tmp_path = dest_dir / f"part_0000_ext_{tag_hash}.parquet.tmp"
+            tbl = _rows_to_table(deduped, schema)
+            pq.write_table(tbl, tmp_path, compression="zstd", compression_level=zstd_level)
+            os.replace(tmp_path, final_path)
+            stats.files_processed += 1
+            stats.rows_written += len(deduped)
+
+    norm_meta: list[dict[str, Any]] = []
+    for row in leg_metadata_rows:
+        rec = dict(row)
+        ts_ns = int(
+            rec.get("recv_ts_ns")
+            or (int(rec.get("ts_ms") or 0) * 1_000_000)
+            or (int(rec.get("ts_s") or 0) * 1_000_000_000)
+            or time.time_ns()
+        )
+        rec["recv_ts_ns"] = ts_ns
+        rec.setdefault("write_ts_ns", ts_ns)
+        rec.setdefault("outcome_side", "YES")
+        rec.setdefault("category", "other")
+        rec.setdefault("subtype", "binary")
+        rec.setdefault("direction_sign", 1)
+        rec.setdefault("tags_json", "[]")
+        rec.setdefault("combo_status", "enabled")
+        rec.setdefault("is_live", False)
+        rec.setdefault("half_split_prob", 0.0)
+        norm_meta.append(rec)
+
+    norm_snaps: list[dict[str, Any]] = []
+    for row in bar_snapshot_rows:
+        rec = dict(row)
+        ts_ns = int(
+            rec.get("recv_ts_ns")
+            or (int(rec.get("ts_ms") or 0) * 1_000_000)
+            or (int(rec.get("ts_s") or 0) * 1_000_000_000)
+            or (int(rec.get("exchange_ts_ms") or 0) * 1_000_000)
+        )
+        bid = rec.get("best_bid")
+        ask = rec.get("best_ask")
+        mid = rec.get("vwap_mid_100")
+        if mid is None and bid is not None and ask is not None:
+            mid = 0.5 * (float(bid) + float(ask))
+        elif mid is not None and (bid is None or ask is None):
+            sp = float(rec.get("spread") or 0.02)
+            bid = max(0.001, float(mid) - 0.5 * sp) if bid is None else float(bid)
+            ask = min(0.999, float(mid) + 0.5 * sp) if ask is None else float(ask)
+        spread = (
+            float(ask) - float(bid)
+            if (rec.get("spread") is None and bid is not None and ask is not None)
+            else rec.get("spread")
+        )
+        norm_snaps.append(
+            {
                 "leg_position_id": str(rec["leg_position_id"]),
                 "best_bid": float(bid) if bid is not None else None,
                 "best_ask": float(ask) if ask is not None else None,
@@ -508,50 +543,51 @@ def ingest_external_bar_archive(
                 "write_ts_ns": ts_ns,
                 "conn_id": str(rec.get("conn_id") or "external_archive"),
             }
-            spool.write("leg_snapshots", out_snap, ts_ns=ts_ns)
+        )
 
-        for row in settlement_rows:
-            rec = dict(row)
-            resolved_ms = int(
-                rec.get("resolved_at_ms")
-                or (int(rec.get("recv_ts_ns") or 0) // 1_000_000)
-                or (int(rec.get("ts_s") or 0) * 1000)
-            )
-            ts_ns = int(rec.get("recv_ts_ns") or (resolved_ms * 1_000_000))
-            rec["resolved_at_ms"] = resolved_ms
-            rec["recv_ts_ns"] = ts_ns
-            rec.setdefault("write_ts_ns", ts_ns)
-            rec.setdefault("settlement_mode", "BINARY")
-            spool.write("settlements", rec, ts_ns=ts_ns)
+    norm_settle: list[dict[str, Any]] = []
+    for row in settlement_rows:
+        rec = dict(row)
+        resolved_ms = int(
+            rec.get("resolved_at_ms")
+            or (int(rec.get("recv_ts_ns") or 0) // 1_000_000)
+            or (int(rec.get("ts_s") or 0) * 1000)
+        )
+        ts_ns = int(rec.get("recv_ts_ns") or (resolved_ms * 1_000_000))
+        rec["resolved_at_ms"] = resolved_ms
+        rec["recv_ts_ns"] = ts_ns
+        rec.setdefault("write_ts_ns", ts_ns)
+        rec.setdefault("settlement_mode", "BINARY")
+        norm_settle.append(rec)
 
-        for row in rfq_request_rows:
-            rec = dict(row)
-            ts_ns = int(rec.get("recv_ts_ns") or (int(rec.get("exchange_ts_ms") or 0) * 1_000_000))
-            rec["recv_ts_ns"] = ts_ns
-            rec.setdefault("write_ts_ns", ts_ns)
-            spool.write("rfq_requests", rec, ts_ns=ts_ns)
+    norm_reqs: list[dict[str, Any]] = []
+    for row in rfq_request_rows:
+        rec = dict(row)
+        ts_ns = int(rec.get("recv_ts_ns") or (int(rec.get("exchange_ts_ms") or 0) * 1_000_000))
+        rec["recv_ts_ns"] = ts_ns
+        rec.setdefault("write_ts_ns", ts_ns)
+        norm_reqs.append(rec)
 
-        for row in rfq_legs_rows:
-            rec = dict(row)
-            ts_ns = int(rec.get("recv_ts_ns") or time.time_ns())
-            rec["recv_ts_ns"] = ts_ns
-            rec.setdefault("write_ts_ns", ts_ns)
-            spool.write("rfq_legs", rec, ts_ns=ts_ns)
+    norm_legs: list[dict[str, Any]] = []
+    for row in rfq_legs_rows:
+        rec = dict(row)
+        ts_ns = int(rec.get("recv_ts_ns") or time.time_ns())
+        rec["recv_ts_ns"] = ts_ns
+        rec.setdefault("write_ts_ns", ts_ns)
+        norm_legs.append(rec)
 
-        for row in rfq_trade_rows:
-            rec = dict(row)
-            ts_ns = int(rec.get("recv_ts_ns") or (int(rec.get("executed_at_ms") or 0) * 1_000_000))
-            rec["recv_ts_ns"] = ts_ns
-            rec.setdefault("write_ts_ns", ts_ns)
-            spool.write("rfq_trades", rec, ts_ns=ts_ns)
-    finally:
-        spool.close()
+    norm_trades: list[dict[str, Any]] = []
+    for row in rfq_trade_rows:
+        rec = dict(row)
+        ts_ns = int(rec.get("recv_ts_ns") or (int(rec.get("executed_at_ms") or 0) * 1_000_000))
+        rec["recv_ts_ns"] = ts_ns
+        rec.setdefault("write_ts_ns", ts_ns)
+        norm_trades.append(rec)
 
-    worker = ParquetCompactionWorker(
-        data_dir=data_dir,
-        rotate_minutes=5,
-        min_free_gib=min_free_gib,
-        close_grace_seconds=0.0,
-        spool_subdir="_ext_ingest",
-    )
-    return worker.compact_once(include_current=True)
+    _write_table_partitions("leg_metadata", norm_meta)
+    _write_table_partitions("leg_snapshots", norm_snaps)
+    _write_table_partitions("settlements", norm_settle)
+    _write_table_partitions("rfq_requests", norm_reqs)
+    _write_table_partitions("rfq_legs", norm_legs)
+    _write_table_partitions("rfq_trades", norm_trades)
+    return stats

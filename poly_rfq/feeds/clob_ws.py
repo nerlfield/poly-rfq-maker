@@ -26,6 +26,11 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover
+    _orjson = None  # type: ignore[assignment]
+
 from poly_rfq.config import FeedsConfig
 from poly_rfq.feeds.catalog import MarketCatalog
 from poly_rfq.types import BookLevel, LegBook
@@ -327,11 +332,14 @@ class ClobMarketListener:
         )
         self._shards: list[_ClobShard] = [_ClobShard(0)]
         self._token_to_shard: OrderedDict[str, int] = OrderedDict()  # LRU by latest RFQ touch
+        self._resolved_tokens: OrderedDict[str, None] = OrderedDict()
+        self._max_resolved_tokens = 50_000
         self._stop_event = asyncio.Event()
         self._running = False
 
         self.frames_received: int = 0
         self.reconnects: int = 0
+        self.unsubscribed_resolved: int = 0
         self.last_msg_ts_ns: int = 0
 
     def stop(self) -> None:
@@ -342,6 +350,8 @@ class ClobMarketListener:
             shard.task = asyncio.create_task(self._shard_loop(shard), name=shard.conn_id)
 
     def _assign_token_to_shard(self, clob_id: str) -> bool:
+        if not clob_id or clob_id in self._resolved_tokens:
+            return False
         if clob_id in self._token_to_shard:
             self._token_to_shard.move_to_end(clob_id)
             return False
@@ -380,16 +390,72 @@ class ClobMarketListener:
         return True
 
     def request_subscribe_position_ids(self, position_ids: Sequence[str]) -> int:
-        """Schedule CLOB WS subscriptions for resolved Exchange v3 leg position IDs."""
+        """Schedule CLOB WS subscriptions for active (unresolved) leg position IDs."""
         added = 0
         for pid in position_ids:
             pid_s = str(pid)
+            if self.catalog.get_leg_resolution(pid_s) is not None:
+                continue
             if not self.catalog.has_clob_mapping(pid_s):
                 continue
             clob_id = self.catalog.get_clob_token_id(pid_s)
             if self._assign_token_to_shard(clob_id):
                 added += 1
         return added
+
+    def _mark_resolved_token(self, clob_id: str) -> None:
+        if not clob_id:
+            return
+        self._resolved_tokens[clob_id] = None
+        self._resolved_tokens.move_to_end(clob_id)
+        while len(self._resolved_tokens) > self._max_resolved_tokens:
+            self._resolved_tokens.popitem(last=False)
+
+    def unsubscribe_clob_tokens(
+        self, clob_ids: Sequence[str], *, mark_resolved: bool = True
+    ) -> int:
+        """Unsubscribe CLOB tokens on their shard socket, evict books, and guard against re-sub."""
+        removed = 0
+        for raw_id in clob_ids:
+            clob_id = str(raw_id)
+            if not clob_id:
+                continue
+            if mark_resolved:
+                self._mark_resolved_token(clob_id)
+            pid = self.catalog.get_position_id_for_clob(clob_id)
+            self._books.pop(pid, None)
+            self._books.pop(clob_id, None)
+            shard_idx = self._token_to_shard.pop(clob_id, None)
+            if shard_idx is None:
+                continue
+            shard = self._shards[shard_idx]
+            shard.tokens.pop(clob_id, None)
+            with contextlib.suppress(asyncio.QueueFull):
+                shard.pending_unsub.put_nowait(clob_id)
+            removed += 1
+            if mark_resolved:
+                self.unsubscribed_resolved += 1
+        return removed
+
+    def unsubscribe_position_ids(
+        self, position_ids: Sequence[str], *, mark_resolved: bool = True
+    ) -> int:
+        """Unsubscribe Exchange v3 position IDs from CLOB WS and evict their in-memory books."""
+        clob_ids: list[str] = []
+        for pid in position_ids:
+            pid_s = str(pid)
+            self._books.pop(pid_s, None)
+            clob_id = self.catalog.get_clob_token_id(pid_s)
+            if clob_id:
+                clob_ids.append(clob_id)
+        return self.unsubscribe_clob_tokens(clob_ids, mark_resolved=mark_resolved)
+
+    def unsubscribe_condition(self, condition_id: str, *, mark_resolved: bool = True) -> int:
+        """Unsubscribe every leg token belonging to a resolved market condition ID."""
+        if not condition_id:
+            return 0
+        pids = self.catalog.get_positions_for_condition(condition_id)
+        return self.unsubscribe_position_ids(pids, mark_resolved=mark_resolved)
 
     def get_leg_book(self, leg_position_id: str) -> LegBook | None:
         state = self._books.get(str(leg_position_id))
@@ -478,7 +544,8 @@ class ClobMarketListener:
         while not shard.pending_sub.empty():
             try:
                 tok = shard.pending_sub.get_nowait()
-                shard.tokens[tok] = None
+                if tok not in self._resolved_tokens:
+                    shard.tokens[tok] = None
             except asyncio.QueueEmpty:
                 break
 
@@ -634,12 +701,11 @@ class ClobMarketListener:
 
     def _handle_raw_text(self, raw_text: str, recv_ts_ns: int, conn_id: str) -> None:
         try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError:
+            payload = _orjson.loads(raw_text) if _orjson is not None else json.loads(raw_text)
+        except ValueError:
             return
         self.frames_received += 1
 
-        # Unconditionally archive raw CLOB wire frame (zero data-dropping flags)
         if self.on_raw_message is not None:
             msg_type = self._classify_clob_msg_type(payload)
             exch_ms = self._extract_exchange_ts_ms(payload)
@@ -769,8 +835,24 @@ class ClobMarketListener:
                 state.tick_size = ts
             return
 
-        # 6. market_resolved
+        # 6. market_resolved: notify callback first (so caller can capture final snapshot),
+        # then immediately unsubscribe resolved tokens on the wire & evict their books.
         if ev_type == "market_resolved":
             cond_id = str(event.get("market") or event.get("condition_id") or "")
             if self.on_market_resolved is not None:
                 self.on_market_resolved(cond_id, event, recv_ts_ns)
+            resolved_clob_ids: list[str] = []
+            raw_assets = event.get("assets_ids")
+            if isinstance(raw_assets, list):
+                resolved_clob_ids.extend(str(a) for a in raw_assets if a)
+            for k in ("asset_id", "winning_asset_id"):
+                val = event.get(k)
+                if val:
+                    resolved_clob_ids.append(str(val))
+            if cond_id:
+                for pid in self.catalog.get_positions_for_condition(cond_id):
+                    resolved_clob_ids.append(self.catalog.get_clob_token_id(pid))
+            if resolved_clob_ids:
+                self.unsubscribe_clob_tokens(
+                    list(dict.fromkeys(resolved_clob_ids)), mark_resolved=True
+                )

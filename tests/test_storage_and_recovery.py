@@ -579,3 +579,106 @@ async def test_clob_bbo_update_multi_socket_sharding_and_parquet_grace_period(
     # 25 seconds after bucket close (> 20s grace) -> compacted cleanly
     st_ready = worker.compact_once(include_current=False, now_ns=bucket_end_ns + 25_000_000_000)
     assert st_ready.files_processed == 1 and st_ready.rows_written == 1
+
+
+async def test_clob_ws_auto_unsubscribes_and_evicts_book_on_market_resolved() -> None:
+    import asyncio
+
+    import websockets
+
+    from poly_rfq.config import FeedsConfig
+    from poly_rfq.feeds.catalog import MarketCatalog
+    from poly_rfq.feeds.clob_ws import ClobMarketListener
+    from poly_rfq.types import LegMeta
+
+    catalog = MarketCatalog()
+    catalog.upsert_leg(
+        LegMeta(leg_position_id="pos_res_yes", leg_condition_id="0xcond_res"),
+        clob_token_id="tok_res_yes",
+    )
+    catalog.upsert_leg(
+        LegMeta(leg_position_id="pos_res_no", leg_condition_id="0xcond_res"),
+        clob_token_id="tok_res_no",
+    )
+    catalog.upsert_leg(
+        LegMeta(leg_position_id="pos_live_yes", leg_condition_id="0xcond_live"),
+        clob_token_id="tok_live_yes",
+    )
+
+    unsub_frames: list[dict[str, object]] = []
+    got_unsub = asyncio.Event()
+    snap_seen_before_evict: list[bool] = []
+
+    async def ws_handler(ws: object) -> None:
+        try:
+            first = await ws.recv()  # type: ignore[attr-defined]
+            assert "assets_ids" in first
+            # Send active book snapshot first
+            await ws.send(  # type: ignore[attr-defined]
+                json.dumps(
+                    {
+                        "event_type": "book",
+                        "asset_id": "tok_res_yes",
+                        "timestamp": 1_760_000_000_000,
+                        "bids": [{"price": "0.60", "size": "200"}],
+                        "asks": [{"price": "0.62", "size": "200"}],
+                    }
+                )
+            )
+            await asyncio.sleep(0.05)
+            # Then send market_resolved for 0xcond_res
+            await ws.send(  # type: ignore[attr-defined]
+                json.dumps(
+                    {
+                        "event_type": "market_resolved",
+                        "market": "0xcond_res",
+                        "assets_ids": ["tok_res_yes", "tok_res_no"],
+                        "winning_asset_id": "tok_res_yes",
+                        "timestamp": 1_760_000_005_000,
+                    }
+                )
+            )
+            async for raw in ws:  # type: ignore[attr-defined]
+                if raw == "PING":
+                    await ws.send("PONG")  # type: ignore[attr-defined]
+                    continue
+                msg = json.loads(raw)
+                if msg.get("operation") == "unsubscribe":
+                    unsub_frames.append(msg)
+                    got_unsub.set()
+        except Exception:
+            pass
+
+    async with websockets.serve(ws_handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        cfg = FeedsConfig(
+            clob_ws_url=f"ws://127.0.0.1:{port}",
+            clob_ws_tokens_per_socket=10,
+            clob_ws_max_sockets=1,
+            clob_ws_max_tracked_legs=10,
+        )
+
+        listener_ref: list[ClobMarketListener] = []
+
+        def on_resolved(_cond_id: str, _ev: dict[str, object], _ts: int) -> None:
+            # Book MUST still be accessible inside callback for final on-demand snapshot!
+            snap_seen_before_evict.append(listener_ref[0].get_leg_book("pos_res_yes") is not None)
+
+        listener = ClobMarketListener(cfg, catalog, on_market_resolved=on_resolved)
+        listener_ref.append(listener)
+        listener.request_subscribe_position_ids(["pos_res_yes", "pos_res_no", "pos_live_yes"])
+        assert listener.subscribed_token_count == 3
+
+        task = asyncio.create_task(listener.run())
+        await asyncio.wait_for(got_unsub.wait(), timeout=3.0)
+        listener.stop()
+        await asyncio.wait_for(task, timeout=3.0)
+
+    assert snap_seen_before_evict == [True]
+    unsub_ids = {t for frame in unsub_frames for t in frame.get("assets_ids", [])}  # type: ignore[union-attr]
+    assert {"tok_res_yes", "tok_res_no"}.issubset(unsub_ids)
+    assert listener.subscribed_token_count == 1  # Only pos_live_yes remains!
+    assert listener.get_leg_book("pos_res_yes") is None  # Evicted from RAM!
+    assert listener.unsubscribed_resolved == 2
+    # Attempting to re-subscribe resolved tokens is permanently ignored
+    assert listener.request_subscribe_position_ids(["pos_res_yes", "pos_res_no"]) == 0

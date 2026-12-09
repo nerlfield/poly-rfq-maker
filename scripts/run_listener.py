@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Process 1: Read-only Polymarket Combos RFQ + CLOB Market WS listener -> rotating JSONL spool.
 
-Unconditionally records all raw wire frames (RFQ WS + CLOB WS, excluding outbound auth credentials
-and redacting inbound auth identity) alongside all normalized tables so no market data is ever lost.
-Disk spool writes run off the asyncio WS event loop on a dedicated bounded writer thread.
+Maintains live CLOB L2 orderbooks in memory over sharded WebSockets and persists orderbook
+snapshots strictly on demand when relevant events occur (`rfq_arrival`, `rfq_trade`,
+`market_resolved`, `settlement_poll`) rather than dumping every continuous tick across all
+markets. Automatically unsubscribes tokens from CLOB WS as soon as markets resolve.
 """
 
 from __future__ import annotations
@@ -202,11 +203,28 @@ async def run_listener(
             ts_ns=st.recv_ts_ns,
         )
 
+    clob_listener_ref: list[ClobMarketListener] = []
+
+    def _emit_on_demand_snapshot(pid: str, now_ns: int, trigger: str) -> None:
+        if not clob_listener_ref:
+            return
+        book = clob_listener_ref[0].get_leg_book(pid)
+        if book is not None:
+            snap = leg_book_to_snapshot_record(book, now_ns=now_ns, trigger=trigger)
+            sink.enqueue("leg_snapshots", snap, ts_ns=now_ns)
+
+    def on_leg_resolved_from_poll(pid: str, _outcome: float) -> None:
+        now_ns = time.time_ns()
+        _emit_on_demand_snapshot(pid, now_ns, trigger="settlement_poll")
+        if clob_listener_ref:
+            clob_listener_ref[0].unsubscribe_position_ids([pid], mark_resolved=True)
+
     catalog_client = CatalogClient(
         cfg.feeds,
         catalog,
         on_leg_metadata=on_leg_metadata,
         on_settlement=on_settlement,
+        on_leg_resolved=on_leg_resolved_from_poll,
     )
 
     def on_raw(
@@ -222,17 +240,37 @@ async def run_listener(
             stream, conn_id, session_id, msg_type, payload, recv_ts_ns, exch_ms, rfq_id
         )
 
-    def on_clob_market_resolved(_cond_id: str, event: dict[str, Any], recv_ts_ns: int) -> None:
+    def on_clob_market_resolved(cond_id: str, event: dict[str, Any], recv_ts_ns: int) -> None:
+        # Archive the market_resolved wire event and capture final on-demand leg book snapshots
+        # BEFORE ClobMarketListener evicts & unsubscribes the resolved tokens.
+        on_raw("clob_ws", "clob-resolved", "market_resolved", event, recv_ts_ns, 0, "")
+        pids_to_snap: list[str] = []
+        if cond_id:
+            pids_to_snap.extend(catalog.get_positions_for_condition(cond_id))
+        raw_assets = event.get("assets_ids")
+        if isinstance(raw_assets, list):
+            for cid_tok in raw_assets:
+                if cid_tok:
+                    pids_to_snap.append(catalog.get_position_id_for_clob(str(cid_tok)))
+        for k in ("asset_id", "winning_asset_id"):
+            if event.get(k):
+                pids_to_snap.append(catalog.get_position_id_for_clob(str(event[k])))
+        for pid in dict.fromkeys(pids_to_snap):
+            _emit_on_demand_snapshot(pid, recv_ts_ns, trigger="market_resolved")
+
         emitted = catalog_client.record_clob_market_resolved(event, recv_ts_ns)
         if emitted:
             log.info("Recorded %d real-time combo settlement(s) from CLOB WS", len(emitted))
 
+    # Keep CLOB L2 books hot in memory without dumping raw CLOB ticks to disk;
+    # snapshots are persisted strictly on demand (rfq_arrival, rfq_trade, market_resolved, settlement).
     clob_listener = ClobMarketListener(
         cfg.feeds,
         catalog,
-        on_raw_message=on_raw,
+        on_raw_message=None,
         on_market_resolved=on_clob_market_resolved,
     )
+    clob_listener_ref.append(clob_listener)
 
     resolve_queue: asyncio.Queue[tuple[str, ...]] = asyncio.Queue(maxsize=4096)
 
@@ -347,6 +385,17 @@ async def run_listener(
             },
             ts_ns=tr.recv_ts_ns,
         )
+        missing_trade_pids: list[str] = []
+        for pid in tr.leg_position_ids:
+            if catalog.get_leg(pid) is None:
+                missing_trade_pids.append(pid)
+            else:
+                clob_listener.request_subscribe_position_ids([pid])
+            # On-demand point-in-time leg book snapshot aligned with confirmed RFQ_TRADE clearing
+            _emit_on_demand_snapshot(pid, tr.recv_ts_ns, trigger="rfq_trade")
+        if missing_trade_pids:
+            with contextlib.suppress(asyncio.QueueFull):
+                resolve_queue.put_nowait(tuple(missing_trade_pids))
 
     bot_filter = build_requester_bot_filter(cfg.feeds, data_dir)
     if bot_filter is not None:
@@ -421,20 +470,6 @@ async def run_listener(
                     [m.leg_position_id for m, _ in resolved]
                 )
 
-    async def periodic_snapshot_loop() -> None:
-        while not stop_event.is_set():
-            try:
-                await asyncio.wait_for(
-                    stop_event.wait(), timeout=cfg.feeds.snapshot_emit_interval_s
-                )
-                return
-            except TimeoutError:
-                pass
-            now_ns = time.time_ns()
-            for book in clob_listener.get_dirty_books(clear_dirty=True):
-                snap = leg_book_to_snapshot_record(book, now_ns=now_ns, trigger="periodic")
-                sink.enqueue("leg_snapshots", snap, ts_ns=now_ns)
-
     async def periodic_catalog_and_settlement_loop() -> None:
         last_cat = time.monotonic()
         last_settle = time.monotonic()
@@ -484,7 +519,7 @@ async def run_listener(
             backlog = sum(1 for _ in (Path(data_dir) / "_live").glob("*/*.jsonl"))
             log.info(
                 "TELEMETRY rss_mb=%.1f rfq_conns=%d rfq_tot=%d (%.2f/s) bot_drop=%d bot_bans=%d "
-                "trades=%d (%.2f/s) clob_shards=%d clob_subs=%d clob_frames=%d books=%d "
+                "trades=%d (%.2f/s) clob_shards=%d clob_subs=%d unsub_res=%d clob_frames=%d books=%d "
                 "stale_legs=%d catalog=%d spool_q=%d spool_rows=%d backlog=%d free_gib=%.2f",
                 _rss_mb(),
                 rfq_listener.active_connection_count,
@@ -496,6 +531,7 @@ async def run_listener(
                 tr_rate,
                 clob_listener.active_shard_count,
                 clob_listener.subscribed_token_count,
+                clob_listener.unsubscribed_resolved,
                 clob_listener.frames_received,
                 clob_listener.tracked_book_count,
                 stale,
@@ -515,7 +551,6 @@ async def run_listener(
         asyncio.create_task(rfq_listener.run(), name="rfq-ws"),
         asyncio.create_task(clob_listener.run(), name="clob-ws"),
         asyncio.create_task(background_resolver_loop(), name="gamma-resolver"),
-        asyncio.create_task(periodic_snapshot_loop(), name="leg-snapshots"),
         asyncio.create_task(periodic_catalog_and_settlement_loop(), name="catalog-settle"),
         asyncio.create_task(telemetry_loop(), name="telemetry"),
     ]

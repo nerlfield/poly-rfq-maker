@@ -111,7 +111,7 @@ class RequesterBotFilter:
 
     Enforces per-requester rate limits on incoming `RFQ_REQUEST` traffic:
     - Tracks request timestamps per `requestor_public_id` in a sliding `window_s` (default 60s).
-    - If a requester submits `> max_requests_per_window` (default > 5/min), that request and
+    - If a requester submits `> max_requests_per_window` (default > 50/min), that request and
       all subsequent requests from that requester are rejected before processing or logging.
     - Repeat offenders receive exponentially growing bans:
       `min(max_ban_s, initial_ban_s * (backoff_base ** (strikes - 1)))`, capped at 3 days (259,200s).
@@ -122,7 +122,7 @@ class RequesterBotFilter:
     def __init__(
         self,
         *,
-        max_requests_per_window: int = 5,
+        max_requests_per_window: int = 50,
         window_s: float = 60.0,
         initial_ban_s: float = 300.0,
         backoff_base: float = 2.0,
@@ -425,7 +425,7 @@ def build_requester_bot_filter(
     state_file = str(getattr(feeds_cfg, "bot_filter_state_file", "requester_bot_bans.json") or "")
     state_path = (Path(data_dir) / state_file) if state_file else None
     return RequesterBotFilter(
-        max_requests_per_window=int(getattr(feeds_cfg, "bot_filter_max_requests_per_min", 5)),
+        max_requests_per_window=int(getattr(feeds_cfg, "bot_filter_max_requests_per_min", 50)),
         window_s=float(getattr(feeds_cfg, "bot_filter_window_s", 60.0)),
         initial_ban_s=float(getattr(feeds_cfg, "bot_filter_initial_ban_s", 300.0)),
         backoff_base=float(getattr(feeds_cfg, "bot_filter_backoff_base", 2.0)),

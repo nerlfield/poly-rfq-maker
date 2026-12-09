@@ -40,7 +40,7 @@ class FeedsConfig:
 
     # Anti-bot requester rate filter (sliding 60s window; exponential ban up to 3 days / 72h)
     bot_filter_enabled: bool = True
-    bot_filter_max_requests_per_min: int = 5
+    bot_filter_max_requests_per_min: int = 50
     bot_filter_window_s: float = 60.0
     bot_filter_initial_ban_s: float = 300.0
     bot_filter_backoff_base: float = 2.0
