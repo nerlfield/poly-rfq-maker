@@ -332,6 +332,8 @@ class ClobMarketListener:
         )
         self._shards: list[_ClobShard] = [_ClobShard(0)]
         self._token_to_shard: OrderedDict[str, int] = OrderedDict()  # LRU by latest RFQ touch
+        self._token_sub_mono: dict[str, float] = {}  # clob_id -> monotonic subscribe timestamp
+        self._min_evict_dwell_s: float = 120.0
         self._resolved_tokens: OrderedDict[str, None] = OrderedDict()
         self._max_resolved_tokens = 50_000
         self._stop_event = asyncio.Event()
@@ -373,11 +375,17 @@ class ClobMarketListener:
             self._shards.append(target_shard)
             self._spawn_shard_if_running(target_shard)
 
-        # At full multi-socket capacity: LRU-evict oldest token & unsubscribe so multi-day runs stay fresh
+        # At full multi-socket capacity: LRU-evict oldest token ONLY if it has dwelled >= 120s
+        # (prevents continuous subscribe/unsubscribe cache-thrashing storms during peak hours!)
+        now_m = time.monotonic()
         if target_shard is None:
             if not self._token_to_shard:
                 return False
+            oldest_tok = next(iter(self._token_to_shard))
+            if (now_m - self._token_sub_mono.get(oldest_tok, 0.0)) < self._min_evict_dwell_s:
+                return False
             evict_tok, evict_shard_idx = self._token_to_shard.popitem(last=False)
+            self._token_sub_mono.pop(evict_tok, None)
             target_shard = self._shards[evict_shard_idx]
             target_shard.tokens.pop(evict_tok, None)
             with contextlib.suppress(asyncio.QueueFull):
@@ -385,6 +393,7 @@ class ClobMarketListener:
 
         target_shard.tokens[clob_id] = None
         self._token_to_shard[clob_id] = target_shard.shard_idx
+        self._token_sub_mono[clob_id] = now_m
         with contextlib.suppress(asyncio.QueueFull):
             target_shard.pending_sub.put_nowait(clob_id)
         return True
@@ -426,6 +435,7 @@ class ClobMarketListener:
             self._books.pop(pid, None)
             self._books.pop(clob_id, None)
             shard_idx = self._token_to_shard.pop(clob_id, None)
+            self._token_sub_mono.pop(clob_id, None)
             if shard_idx is None:
                 continue
             shard = self._shards[shard_idx]
@@ -512,12 +522,16 @@ class ClobMarketListener:
     async def _shard_loop(self, shard: _ClobShard) -> None:
         backoff = self.config.reconnect_min_backoff_s
         while not self._stop_event.is_set():
+            t0 = time.monotonic()
             try:
                 await self._run_shard_connection(shard)
                 backoff = self.config.reconnect_min_backoff_s
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                # Reset backoff if the socket lived healthily for >= 30s before dropping
+                if (time.monotonic() - t0) >= 30.0:
+                    backoff = self.config.reconnect_min_backoff_s
                 self.reconnects += 1
                 delay = min(self.config.reconnect_max_backoff_s, backoff) + random.uniform(0.0, 0.5)
                 log.warning(
@@ -535,6 +549,7 @@ class ClobMarketListener:
 
     async def _run_shard_connection(self, shard: _ClobShard) -> None:
         conn_id = shard.conn_id
+        send_lock = asyncio.Lock()
         # Drain any queued sub/unsub into shard.tokens before opening socket
         while not shard.pending_unsub.empty():
             try:
@@ -556,6 +571,10 @@ class ClobMarketListener:
             except TimeoutError:
                 pass
 
+        async def _safe_send(ws_sock: Any, payload_str: str) -> None:
+            async with send_lock:
+                await ws_sock.send(payload_str)
+
         async with websockets.connect(
             self.config.clob_ws_url,
             ping_interval=None,
@@ -564,7 +583,7 @@ class ClobMarketListener:
         ) as ws:
             # Subscribe in chunks BEFORE starting periodic text "PING":
             # chunk 0 initializes the market channel (`type: "market"`);
-            # subsequent chunks MUST use `operation: "subscribe"`.
+            # subsequent chunks MUST use `operation: "subscribe"` (paced slightly to avoid snapshot burst).
             initial_tokens = list(shard.tokens.keys())[: self._tokens_per_socket]
             batch_sz = max(1, self.config.clob_ws_subscribe_batch_size)
             sent_initial = False
@@ -578,25 +597,31 @@ class ClobMarketListener:
                     }
                     sent_initial = True
                 else:
+                    await asyncio.sleep(0.05)
                     sub_msg = {
                         "assets_ids": chunk,
                         "operation": "subscribe",
                         "custom_feature_enabled": True,
                     }
-                await ws.send(json.dumps(sub_msg, separators=(",", ":")))
+                await _safe_send(ws, json.dumps(sub_msg, separators=(",", ":")))
             log.info("[%s] Subscribed to %d CLOB leg tokens", conn_id, len(initial_tokens))
 
-            ping_task = asyncio.create_task(self._ping_loop(ws, conn_id))
+            ping_task = asyncio.create_task(self._ping_loop(ws, conn_id, _safe_send))
             sub_task = asyncio.create_task(
-                self._dynamic_subscribe_loop(ws, shard, already_initialized=sent_initial)
+                self._dynamic_subscribe_loop(
+                    ws, shard, _safe_send, already_initialized=sent_initial
+                )
             )
             try:
+                # Expect at least a text "PONG" within 35s since we send text "PING" every 10s
+                recv_timeout = max(25.0, self.config.clob_ws_ping_interval_s * 3.5)
                 while not self._stop_event.is_set():
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=45.0)
-                    except TimeoutError:
-                        await ws.send("PING")
-                        continue
+                        raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
+                    except TimeoutError as exc:
+                        raise ConnectionError(
+                            f"CLOB WS silent freeze (no PONG/data in {recv_timeout:.0f}s)"
+                        ) from exc
                     except ConnectionClosed as exc:
                         code = exc.rcvd.code if exc.rcvd else None
                         raise ConnectionError(f"CLOB WS closed: code={code}") from exc
@@ -611,19 +636,37 @@ class ClobMarketListener:
             finally:
                 ping_task.cancel()
                 sub_task.cancel()
+                await asyncio.gather(ping_task, sub_task, return_exceptions=True)
 
-    async def _ping_loop(self, ws: Any, conn_id: str) -> None:
+    async def _ping_loop(
+        self,
+        ws: Any,
+        conn_id: str,
+        safe_send: Callable[[Any, str], Any],
+    ) -> None:
+        """Application-level text 'PING' every 10s per Polymarket CLOB WS spec (serialized via send_lock)."""
         try:
             while not self._stop_event.is_set():
                 await asyncio.sleep(self.config.clob_ws_ping_interval_s)
-                await ws.send("PING")
+                try:
+                    await safe_send(ws, "PING")
+                except ConnectionClosed:
+                    return
+                except Exception as exc:
+                    log.warning("[%s] CLOB text PING send error (%s); forcing reconnect", conn_id, exc)
+                    with contextlib.suppress(Exception):
+                        await ws.close(code=1011, reason="ping send failed")
+                    return
         except asyncio.CancelledError:
             return
-        except Exception as exc:
-            log.debug("[%s] CLOB text PING failed: %s", conn_id, exc)
 
     async def _dynamic_subscribe_loop(
-        self, ws: Any, shard: _ClobShard, *, already_initialized: bool
+        self,
+        ws: Any,
+        shard: _ClobShard,
+        safe_send: Callable[[Any, str], Any],
+        *,
+        already_initialized: bool,
     ) -> None:
         conn_id = shard.conn_id
         initialized = already_initialized
@@ -637,23 +680,24 @@ class ClobMarketListener:
                     except asyncio.QueueEmpty:
                         break
                 if unsub_batch and initialized:
-                    await ws.send(
+                    await safe_send(
+                        ws,
                         json.dumps(
                             {
                                 "assets_ids": list(dict.fromkeys(unsub_batch)),
                                 "operation": "unsubscribe",
                             },
                             separators=(",", ":"),
-                        )
+                        ),
                     )
 
-                # 2. Wait briefly for new subscription tokens and coalesce bursts
+                # 2. Wait for new subscription tokens and coalesce bursts over 0.25s
                 try:
                     tok = await asyncio.wait_for(shard.pending_sub.get(), timeout=0.5)
                 except TimeoutError:
                     continue
                 batch = [tok]
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.25)
                 while len(batch) < self.config.clob_ws_subscribe_batch_size:
                     try:
                         batch.append(shard.pending_sub.get_nowait())
@@ -675,7 +719,7 @@ class ClobMarketListener:
                         "operation": "subscribe",
                         "custom_feature_enabled": True,
                     }
-                await ws.send(json.dumps(msg, separators=(",", ":")))
+                await safe_send(ws, json.dumps(msg, separators=(",", ":")))
                 log.debug(
                     "[%s] Dynamically subscribed %d CLOB tokens (shard_total=%d)",
                     conn_id,
@@ -684,8 +728,10 @@ class ClobMarketListener:
                 )
         except asyncio.CancelledError:
             return
+        except ConnectionClosed:
+            return
         except Exception as exc:
-            log.debug("[%s] Dynamic subscribe loop stopped: %s", conn_id, exc)
+            log.warning("[%s] Dynamic subscribe loop error: %s", conn_id, exc)
 
     def _get_or_create_book(self, clob_token_id: str) -> OrderBookState:
         pid = self.catalog.get_position_id_for_clob(clob_token_id)

@@ -84,10 +84,25 @@ def _title_tokens(title: str) -> set[str]:
     return {tok for tok in re.split(r"[^a-z0-9]+", title.lower()) if len(tok) > 2}
 
 
+def _identity_matrix(n: int) -> np.ndarray:
+    """Leak-free identity matrix (avoids numpy 2.4.0 flatiter C-memory leak in np.eye/fill_diagonal)."""
+    a = np.zeros((n, n), dtype=float)
+    for idx in range(n):
+        a[idx, idx] = 1.0
+    return a
+
+
+def _set_unit_diagonal(mat: np.ndarray) -> None:
+    """Leak-free unit diagonal assignment (avoids numpy 2.4.0 flatiter leak in np.fill_diagonal)."""
+    n = min(mat.shape[0], mat.shape[1])
+    for idx in range(n):
+        mat[idx, idx] = 1.0
+
+
 def ensure_psd_correlation(corr: np.ndarray, min_eig: float = 1e-6) -> np.ndarray:
     """Project a symmetric matrix onto a unit-diagonal PSD correlation matrix with lambda_min >= min_eig."""
     mat = 0.5 * (corr + corr.T)
-    np.fill_diagonal(mat, 1.0)
+    _set_unit_diagonal(mat)
     eigvals, eigvecs = np.linalg.eigh(mat)
     if float(np.min(eigvals)) >= min_eig:
         return np.clip(mat, -1.0, 1.0)
@@ -98,7 +113,7 @@ def ensure_psd_correlation(corr: np.ndarray, min_eig: float = 1e-6) -> np.ndarra
     d = np.sqrt(np.maximum(np.diag(psd), 1e-12))
     psd = psd / np.outer(d, d)
     psd = 0.5 * (psd + psd.T)
-    np.fill_diagonal(psd, 1.0)
+    _set_unit_diagonal(psd)
 
     # Diagonal rescaling can slightly lower the minimum eigenvalue; blend toward I if needed
     # (convex combination of correlation matrix and I preserves exact unit diagonal).
@@ -106,8 +121,8 @@ def ensure_psd_correlation(corr: np.ndarray, min_eig: float = 1e-6) -> np.ndarra
     if min_after < min_eig:
         alpha = (min_eig - min_after) / max(1e-12, 1.0 - min_after)
         alpha = min(1.0, max(0.0, alpha + 1e-9))
-        psd = (1.0 - alpha) * psd + alpha * np.eye(psd.shape[0], dtype=float)
-        np.fill_diagonal(psd, 1.0)
+        psd = (1.0 - alpha) * psd + alpha * _identity_matrix(psd.shape[0])
+        _set_unit_diagonal(psd)
     return np.clip(psd, -1.0, 1.0)
 
 
@@ -750,7 +765,7 @@ class CorrelationEstimator:
             rec = deque(maxlen=512)
             self._recent_probs[pid] = rec
         rec.append((ts_ns, p_clip))
-        cutoff_ns = ts_ns - 120_000_000_000
+        cutoff_ns = ts_ns - 180_000_000_000
         while len(rec) > 1 and rec[0][0] < cutoff_ns:
             rec.popleft()
 
@@ -789,6 +804,17 @@ class CorrelationEstimator:
         if p_latest is None or p_earliest is None:
             return 0.0
         return abs(p_latest - p_earliest)
+
+    def recent_range_abs(self, leg_position_id: str, now_ns: int, window_s: float = 180.0) -> float:
+        """Max minus min leg probability over trailing `window_s` seconds (<= now_ns)."""
+        rec = self._recent_probs.get(str(leg_position_id))
+        if not rec or len(rec) < 2:
+            return 0.0
+        cutoff_ns = now_ns - int(window_s * 1_000_000_000)
+        vals = [p for ts, p in rec if cutoff_ns <= ts <= now_ns]
+        if len(vals) < 2:
+            return 0.0
+        return max(vals) - min(vals)
 
     def _empirical_pair_corr(
         self,
@@ -864,9 +890,9 @@ class CorrelationEstimator:
     def estimate_matrix(self, legs: Sequence[LegMeta], now_ns: int) -> CorrelationEstimate:
         """Build causal shrunk PSD correlation matrix + pairwise uncertainty matrix for `legs`."""
         k = len(legs)
-        prior_mat = np.eye(k, dtype=float)
-        emp_mat = np.eye(k, dtype=float)
-        corr_mat = np.eye(k, dtype=float)
+        prior_mat = _identity_matrix(k)
+        emp_mat = _identity_matrix(k)
+        corr_mat = _identity_matrix(k)
         unc_mat = np.zeros((k, k), dtype=float)
         neff_mat = np.zeros((k, k), dtype=float)
 
@@ -1112,7 +1138,7 @@ def recover_implied_correlation(
 
     def _eval(r: float) -> float:
         mat = np.full((k, k), r, dtype=float)
-        np.fill_diagonal(mat, 1.0)
+        _set_unit_diagonal(mat)
         return copula_joint_probability(
             p_arr,
             mat,

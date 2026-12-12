@@ -90,6 +90,12 @@ class PricingConfig:
     reject_duplicate_legs: bool = True
     duplicate_corr_threshold: float = 0.98
     duplicate_title_jaccard: float = 0.90
+    # M7 4D Physics & Live Adverse-Selection Guards (opt-in defaults preserve existing unit tests)
+    use_physics_m7: bool = False
+    reject_live_sports: bool = False
+    max_trailing_jump_reject: float = 0.0
+    trailing_jump_window_s: float = 180.0
+    reject_unmodeled_same_game: bool = False
 
 
 @dataclass(slots=True)

@@ -25,6 +25,7 @@ from poly_rfq.fixed_point import (
 )
 from poly_rfq.pricing.correlation import CorrelationEstimator, ensure_psd_correlation
 from poly_rfq.pricing.leg_fair import FairProbProvider, estimate_leg_fair
+from poly_rfq.pricing.physics import Soccer4DCalibrator, price_combo_m7
 from poly_rfq.types import (
     FundingSource,
     LegBook,
@@ -157,10 +158,14 @@ class QuoteEngine:
         corr_estimator: CorrelationEstimator,
         *,
         external_provider: FairProbProvider | None = None,
+        match_legs_provider: object | None = None,
+        soccer_calibrator: Soccer4DCalibrator | None = None,
     ) -> None:
         self.cfg = config
         self.corr = corr_estimator
         self.external_provider = external_provider
+        self.match_legs_provider = match_legs_provider
+        self.soccer_calibrator = soccer_calibrator or Soccer4DCalibrator()
         self._fallback_risk = _UnconstrainedRiskGuidance()
 
     def evaluate(
@@ -195,10 +200,19 @@ class QuoteEngine:
         if len(legs_meta) != k:
             return _reject("LEG_METADATA_MISMATCH")
 
-        # 1. Estimate per-leg fair probabilities & validate book quality
+        # 1. Causal in-play / jump-velocity toxicity guards + per-leg fair probabilities
+        if pcfg.reject_live_sports and any(m.is_live for m in legs_meta):
+            return _reject("LIVE_IN_PLAY_TOXICITY")
+
         leg_ests = []
         for pid, meta in zip(rfq.leg_position_ids, legs_meta, strict=True):
             jump = self.corr.recent_jump_abs(pid, now_ns)
+            if pcfg.max_trailing_jump_reject > 0.0:
+                rng_jump = self.corr.recent_range_abs(
+                    pid, now_ns, window_s=pcfg.trailing_jump_window_s
+                )
+                if rng_jump >= pcfg.max_trailing_jump_reject:
+                    return _reject(f"FAST_JUMP_TOXICITY:{rng_jump * 100:.1f}c")
             est = estimate_leg_fair(
                 leg_books.get(pid),
                 meta,
@@ -214,36 +228,64 @@ class QuoteEngine:
         leg_probs = [e.fair_prob for e in leg_ests]
         ind_prob = float(np.prod(leg_probs))
 
-        # 2. Causal 3-layer correlation estimation & hard structural guards
-        corr_est = self.corr.estimate_matrix(legs_meta, now_ns)
-        if corr_est.has_mutually_exclusive_legs:
-            return _reject("CONTRADICTORY_LEGS", fair_p=0.0)
-        if corr_est.has_duplicate_legs and pcfg.reject_duplicate_legs:
-            return _reject("DUPLICATE_OR_PERFECTLY_CORRELATED_LEGS", fair_p=min(leg_probs))
-
-        fair_prob = self.corr.evaluate_joint(leg_probs, corr_est.corr_matrix)
-        correlation_adj = fair_prob - ind_prob
-        sensitivities = self.corr.evaluate_sensitivities(leg_probs, corr_est.corr_matrix, fair_prob)
-
-        # 3. Term 2: Correlation uncertainty charge (conservative adversarial boundary)
-        corr_plus = ensure_psd_correlation(
-            np.clip(corr_est.corr_matrix + corr_est.uncertainty_matrix, -0.99, 0.99),
-            min_eig=self.cfg.correlation.min_eigenvalue,
-        )
-        corr_minus = ensure_psd_correlation(
-            np.clip(corr_est.corr_matrix - corr_est.uncertainty_matrix, -0.99, 0.99),
-            min_eig=self.cfg.correlation.min_eigenvalue,
-        )
-        p_plus = self.corr.evaluate_joint(leg_probs, corr_plus)
-        p_minus = self.corr.evaluate_joint(leg_probs, corr_minus)
-
-        if rfq.direction == "BUY":
-            # Maker sells YES => adversely exposed if true joint prob is HIGHER
-            raw_corr_unc = max(0.0, max(p_plus, p_minus) - fair_prob)
+        # 2. Joint probability: M7 4D Latent-Score Physics OR legacy 3-layer Copula
+        if pcfg.use_physics_m7:
+            phys = price_combo_m7(
+                legs_meta,
+                leg_probs,
+                calibrator=self.soccer_calibrator,
+                match_legs_provider=self.match_legs_provider,
+                leg_books=leg_books,
+                now_ns=now_ns,
+                corr_shock=self.cfg.correlation.corr_shock,
+                mode="m7",
+            )
+            if phys.has_contradiction:
+                return _reject("CONTRADICTORY_LEGS", fair_p=0.0)
+            if pcfg.reject_unmodeled_same_game and phys.has_unmodeled_se:
+                return _reject("UNMODELED_SAME_GAME", fair_p=phys.fair_prob)
+            fair_prob = phys.fair_prob
+            correlation_adj = fair_prob - ind_prob
+            sensitivities = phys.sensitivities
+            corr_matrix = phys.corr_matrix
+            max_abs_corr = phys.max_abs_rho
+            dep_class = "+".join(phys.model_tags)
+            avg_corr_unc = 0.06 if phys.has_same_game else 0.0
+            corr_uncertainty_charge = (0.012 * pcfg.corr_uncertainty_mult) if phys.has_same_game else 0.0
         else:
-            # Maker buys YES => adversely exposed if true joint prob is LOWER
-            raw_corr_unc = max(0.0, fair_prob - min(p_plus, p_minus))
-        corr_uncertainty_charge = raw_corr_unc * pcfg.corr_uncertainty_mult
+            corr_est = self.corr.estimate_matrix(legs_meta, now_ns)
+            if corr_est.has_mutually_exclusive_legs:
+                return _reject("CONTRADICTORY_LEGS", fair_p=0.0)
+            if corr_est.has_duplicate_legs and pcfg.reject_duplicate_legs:
+                return _reject("DUPLICATE_OR_PERFECTLY_CORRELATED_LEGS", fair_p=min(leg_probs))
+
+            fair_prob = self.corr.evaluate_joint(leg_probs, corr_est.corr_matrix)
+            correlation_adj = fair_prob - ind_prob
+            sensitivities = self.corr.evaluate_sensitivities(
+                leg_probs, corr_est.corr_matrix, fair_prob
+            )
+            corr_matrix = corr_est.corr_matrix
+            max_abs_corr = corr_est.max_abs_corr
+            dep_class = corr_est.dependence_class
+            avg_corr_unc = corr_est.avg_uncertainty
+
+            # 3. Term 2: Correlation uncertainty charge (conservative adversarial boundary)
+            corr_plus = ensure_psd_correlation(
+                np.clip(corr_est.corr_matrix + corr_est.uncertainty_matrix, -0.99, 0.99),
+                min_eig=self.cfg.correlation.min_eigenvalue,
+            )
+            corr_minus = ensure_psd_correlation(
+                np.clip(corr_est.corr_matrix - corr_est.uncertainty_matrix, -0.99, 0.99),
+                min_eig=self.cfg.correlation.min_eigenvalue,
+            )
+            p_plus = self.corr.evaluate_joint(leg_probs, corr_plus)
+            p_minus = self.corr.evaluate_joint(leg_probs, corr_minus)
+
+            if rfq.direction == "BUY":
+                raw_corr_unc = max(0.0, max(p_plus, p_minus) - fair_prob)
+            else:
+                raw_corr_unc = max(0.0, fair_prob - min(p_plus, p_minus))
+            corr_uncertainty_charge = raw_corr_unc * pcfg.corr_uncertainty_mult
 
         # 4. Term 3: Leg liquidity & staleness charge: sum_i |dP/dp_i| * (0.5*s_i + lambda_stale * age_s)
         leg_liq_charge = 0.0
@@ -271,7 +313,7 @@ class QuoteEngine:
         adverse_selection_charge = (
             (pcfg.adverse_selection_base_bps / 10_000.0) * combo_complexity * prob_vol_scale
             + (pcfg.adverse_selection_same_event_bps / 10_000.0)
-            * corr_est.max_abs_corr
+            * max_abs_corr
             * prob_vol_scale
             + (pcfg.adverse_selection_size_bps / 10_000.0) * size_factor * prob_vol_scale
             + jump_term
@@ -334,7 +376,7 @@ class QuoteEngine:
             tentative_price=e6_to_float(tentative_price_e6),
             requested_shares=e6_to_float(req_max_shares_e6),
             leg_sensitivities=sensitivities,
-            corr_matrix=corr_est.corr_matrix,
+            corr_matrix=corr_matrix,
             now_ns=now_ns,
             leg_probs=leg_prob_map,
             min_quote_size_shares=pcfg.min_quote_size_shares,
@@ -432,12 +474,12 @@ class QuoteEngine:
             inventory_widen=inventory_widen,
             raw_quote_price=raw_quote,
             final_quote_price=final_price,
-            max_abs_corr=corr_est.max_abs_corr,
-            avg_corr_uncertainty=corr_est.avg_uncertainty,
+            max_abs_corr=max_abs_corr,
+            avg_corr_uncertainty=avg_corr_unc,
             leg_probs=tuple(leg_probs),
             leg_sensitivities=sensitivities,
-            correlation_matrix=tuple(tuple(float(v) for v in row) for row in corr_est.corr_matrix),
-            dependence_class=corr_est.dependence_class,
+            correlation_matrix=tuple(tuple(float(v) for v in row) for row in corr_matrix),
+            dependence_class=dep_class,
             eval_ms=eval_ms,
         )
         explanation = _format_explanation(

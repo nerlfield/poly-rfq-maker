@@ -12,6 +12,7 @@ from scipy.special import ndtri
 from poly_rfq.config import RiskConfig
 from poly_rfq.fixed_point import e6_to_float
 from poly_rfq.pricing.correlation import CorrelationEstimator, ensure_psd_correlation
+from poly_rfq.pricing.physics import extract_match_key
 from poly_rfq.pricing.quoter import RiskQuoteGuidance
 from poly_rfq.risk.portfolio import Portfolio
 from poly_rfq.types import FundingSource, LegMeta, Position, RFQRequest
@@ -89,8 +90,8 @@ class RiskManager:
                 leg_abs_shock[pid] = leg_abs_shock.get(pid, 0.0) + max_loss * max(
                     0.25, min(1.0, s * 1.25)
                 )
-                if idx < len(legs) and legs[idx].event_id:
-                    ev = legs[idx].event_id
+                if idx < len(legs) and (legs[idx].event_id or legs[idx].slug or legs[idx].title):
+                    ev = extract_match_key(legs[idx])
                     event_signed[ev] = event_signed.get(ev, 0.0) + delta_usd
                     if ev not in seen_events:
                         event_abs_shock[ev] = event_abs_shock.get(ev, 0.0) + max_loss
@@ -315,7 +316,9 @@ class RiskManager:
             ),
             default=0.0,
         )
-        event_ids = {m.event_id for m in legs_meta if m.event_id}
+        event_ids = {
+            extract_match_key(m) for m in legs_meta if (m.event_id or m.slug or m.title)
+        }
         u_event = max(
             (
                 event_exp.get(ev, 0.0) / max(1.0, cfg.event_cluster_max_exposure_usd)

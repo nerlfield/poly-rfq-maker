@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pyarrow.parquet as pq
 
 from poly_rfq.backtest.historical_calibration import (
     evaluate_model_causally,
@@ -17,9 +20,13 @@ from poly_rfq.config import load_config
 from poly_rfq.feeds.history import (
     HistoricalLegSeries,
     build_historical_combo_grid,
+    collect_official_sports_5m_dataset,
     load_historical_combos_from_parquet,
+    normalize_sport_tags,
     select_resolved_event_legs,
+    stream_official_sports_5m_to_parquet,
     write_historical_1m_parquet,
+    write_historical_candles_parquet,
 )
 from poly_rfq.types import LegMeta
 
@@ -255,3 +262,396 @@ def test_historical_1m_zero_lookahead_future_tamper_and_parquet_roundtrip(tmp_pa
     )
     assert len(report.models) == 5
     assert len(report.hyperparam_grid) == 12
+
+
+def _make_mock_market(
+    cid: str,
+    pid_yes: str,
+    clob_yes: str,
+    *,
+    smt: str,
+    question: str,
+    slug: str,
+    volume: float,
+    outcome_yes: str = "1",
+    neg_risk_id: str | None = None,
+    closed_time: str = "2026-10-18T17:48:20Z",
+    extra_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    out_no = "0" if outcome_yes == "1" else "1"
+    mkt: dict[str, Any] = {
+        "conditionId": cid,
+        "positionIds": [pid_yes, f"{pid_yes}_no"],
+        "clobTokenIds": [clob_yes, f"{clob_yes}_no"],
+        "outcomes": ["Yes", "No"],
+        "outcomePrices": [outcome_yes, out_no],
+        "sportsMarketType": smt,
+        "question": question,
+        "slug": slug,
+        "volume": volume,
+        "closed": True,
+        "closedTime": closed_time,
+        "umaResolutionStatus": "resolved",
+    }
+    if neg_risk_id:
+        mkt["negRiskMarketID"] = neg_risk_id
+    if extra_events is not None:
+        mkt["events"] = extra_events
+    return mkt
+
+
+def test_sports_5m_all_legs_soccer_more_markets_and_daily_cap(tmp_path: Path) -> None:
+    assert normalize_sport_tags(["NBA", "soccer", "football", "nfl"]) == ("nba", "soccer", "nfl")
+
+    # 1. Soccer parent (3-way ML sharing negRiskMarketID) + sibling -more-markets (BTTS, O/U, illiquid dust)
+    soccer_parent = {
+        "id": "ev_epl_1",
+        "slug": "epl-not-ars-2026-10-18",
+        "title": "Nottingham Forest vs Arsenal",
+        "volume": 13_700_000.0,
+        "startTime": "2026-10-18T15:30:00Z",
+        "closedTime": "2026-10-18T17:48:20Z",
+        "tags": [{"slug": "soccer"}, {"slug": "epl"}, {"slug": "sports"}],
+        "markets": [
+            _make_mock_market(
+                "0xml_home",
+                "pos_ml_home",
+                "clob_ml_home",
+                smt="moneyline",
+                question="Will Forest win?",
+                slug="epl-not-ars-home",
+                volume=700_000.0,
+                outcome_yes="0",
+                neg_risk_id="0xneg_epl_1",
+            ),
+            _make_mock_market(
+                "0xml_draw",
+                "pos_ml_draw",
+                "clob_ml_draw",
+                smt="moneyline",
+                question="Will Forest vs Arsenal end in a draw?",
+                slug="epl-not-ars-draw",
+                volume=135_000.0,
+                outcome_yes="0",
+                neg_risk_id="0xneg_epl_1",
+            ),
+            _make_mock_market(
+                "0xml_away",
+                "pos_ml_away",
+                "clob_ml_away",
+                smt="moneyline",
+                question="Will Arsenal win?",
+                slug="epl-not-ars-away",
+                volume=12_800_000.0,
+                outcome_yes="1",
+                neg_risk_id="0xneg_epl_1",
+            ),
+        ],
+    }
+    soccer_more_markets = {
+        "id": "ev_epl_1_mm",
+        "slug": "epl-not-ars-2026-10-18-more-markets",
+        "title": "Nottingham Forest vs Arsenal - More Markets",
+        "volume": 1_500_000.0,
+        "closedTime": "2026-10-18T17:48:20Z",
+        "markets": [
+            _make_mock_market(
+                "0xou25",
+                "pos_ou25",
+                "clob_ou25",
+                smt="totals",
+                question="Forest vs Arsenal O/U 2.5 goals",
+                slug="epl-not-ars-total-2pt5",
+                volume=720_000.0,
+                outcome_yes="0",
+                extra_events=[{"id": "ev_epl_1_mm"}],  # Must be overridden to parent ev_epl_1!
+            ),
+            _make_mock_market(
+                "0xbtts",
+                "pos_btts",
+                "clob_btts",
+                smt="both_teams_to_score",
+                question="Both Teams to Score?",
+                slug="epl-not-ars-btts",
+                volume=55_000.0,
+                outcome_yes="0",
+            ),
+            _make_mock_market(
+                "0xdust",
+                "pos_dust",
+                "clob_dust",
+                smt="totals",
+                question="Illiquid corner total",
+                slug="epl-not-ars-corners",
+                volume=1_200.0,  # Filtered out by min_market_volume_usd=20_000
+                outcome_yes="1",
+            ),
+        ],
+    }
+    # Standalone -more-markets event and non-game futures must be rejected when require_sports_game=True
+    assert (
+        select_resolved_event_legs(
+            soccer_more_markets,
+            max_markets_per_event=None,
+            min_market_volume_usd=20_000.0,
+            keep_all_neg_risk=True,
+            require_sports_game=True,
+        )
+        == []
+    )
+    futures_event = {
+        "id": "ev_nba_fut",
+        "slug": "nba-champion-2026",
+        "title": "NBA Champion",
+        "volume": 9_000_000.0,
+        "closedTime": "2026-10-18T22:00:00Z",
+        "markets": [
+            {
+                "conditionId": "0xfut1",
+                "positionIds": ["p_f1", "p_f1_n"],
+                "clobTokenIds": ["c_f1", "c_f1_n"],
+                "outcomes": ["Yes", "No"],
+                "outcomePrices": ["1", "0"],
+                "question": "Will Celtics win NBA Finals?",
+                "slug": "nba-champ-bos",
+                "volume": 500_000.0,
+                "closed": True,
+                "closedTime": "2026-10-18T22:00:00Z",
+                "umaResolutionStatus": "resolved",
+            }
+        ],
+    }
+    assert (
+        select_resolved_event_legs(
+            futures_event,
+            max_markets_per_event=None,
+            min_market_volume_usd=20_000.0,
+            keep_all_neg_risk=True,
+            require_sports_game=True,
+        )
+        == []
+    )
+
+    # All 5 liquid legs (3-way ML + O/U 2.5 + BTTS) retained under unified parent event_id; dust dropped
+    legs_merged = select_resolved_event_legs(
+        soccer_parent,
+        max_markets_per_event=None,
+        min_market_volume_usd=20_000.0,
+        keep_all_neg_risk=True,
+        require_sports_game=True,
+        extra_markets=soccer_more_markets["markets"],
+    )
+    assert len(legs_merged) == 5
+    assert {leg.meta.leg_position_id for leg in legs_merged} == {
+        "pos_ml_home",
+        "pos_ml_draw",
+        "pos_ml_away",
+        "pos_ou25",
+        "pos_btts",
+    }
+    assert all(leg.meta.event_id == "ev_epl_1" for leg in legs_merged)
+
+    # Mock client testing daily cap (max_events_per_day=2), illiquid filtering, soccer merge & fidelity=5
+    def _make_nba_game(ev_id: str, slug: str, vol: float, closed_iso: str) -> dict[str, Any]:
+        return {
+            "id": ev_id,
+            "slug": slug,
+            "title": f"NBA {slug}",
+            "volume": vol,
+            "startTime": "2026-10-18T15:30:00Z",
+            "closedTime": closed_iso,
+            "tags": [{"slug": "nba"}, {"slug": "sports"}],
+            "markets": [
+                _make_mock_market(
+                    f"0x{ev_id}_ml",
+                    f"pos_{ev_id}_ml",
+                    f"clob_{ev_id}_ml",
+                    smt="moneyline",
+                    question="Team A vs Team B",
+                    slug=f"{slug}-ml",
+                    volume=500_000.0,
+                    outcome_yes="1",
+                    closed_time=closed_iso,
+                ),
+                _make_mock_market(
+                    f"0x{ev_id}_sp",
+                    f"pos_{ev_id}_sp",
+                    f"clob_{ev_id}_sp",
+                    smt="spreads",
+                    question="Spread -4.5",
+                    slug=f"{slug}-spread",
+                    volume=120_000.0,
+                    outcome_yes="1",
+                    closed_time=closed_iso,
+                ),
+                _make_mock_market(
+                    f"0x{ev_id}_tot",
+                    f"pos_{ev_id}_tot",
+                    f"clob_{ev_id}_tot",
+                    smt="totals",
+                    question="O/U 221.5",
+                    slug=f"{slug}-total",
+                    volume=80_000.0,
+                    outcome_yes="0",
+                    closed_time=closed_iso,
+                ),
+            ],
+        }
+
+    nba_ev1 = _make_nba_game(
+        "ev_nba_1", "nba-cle-phi-2026-10-18", 4_000_000.0, "2026-10-18T21:00:00Z"
+    )
+    nba_ev2 = _make_nba_game(
+        "ev_nba_2", "nba-lal-bos-2026-10-18", 3_000_000.0, "2026-10-18T22:00:00Z"
+    )
+    nba_low = _make_nba_game(
+        "ev_nba_low", "nba-low-vol-2026-10-18", 50_000.0, "2026-10-18T23:00:00Z"
+    )
+
+    class _MockClient:
+        def __init__(self) -> None:
+            self.seen_fidelities: set[int] = set()
+
+        async def fetch_closed_events(
+            self,
+            *,
+            tag_slug: str,
+            end_date_min: str = "",
+            limit: int = 100,
+            offset: int = 0,
+            order: str = "volume",
+        ) -> list[dict[str, Any]]:
+            _ = (end_date_min, limit, order)
+            if offset > 0:
+                return []
+            if tag_slug == "nba":
+                return [futures_event, nba_ev1, nba_ev2, nba_low]
+            if tag_slug == "soccer":
+                # Same UTC day 2026-10-18 -> will be capped if max_events_per_day=2,
+                # so also provide a second-day soccer match!
+                soccer_day2 = copy.deepcopy(soccer_parent)
+                soccer_day2["id"] = "ev_epl_day2"
+                soccer_day2["slug"] = "epl-not-ars-2026-10-19"
+                soccer_day2["startTime"] = "2026-10-19T15:30:00Z"
+                soccer_day2["closedTime"] = "2026-10-19T17:48:20Z"
+                for m in soccer_day2["markets"]:
+                    m["conditionId"] = m["conditionId"] + "_d2"
+                    m["positionIds"] = [p + "_d2" for p in m["positionIds"]]
+                    m["clobTokenIds"] = [c + "_d2" for c in m["clobTokenIds"]]
+                    m["closedTime"] = "2026-10-19T17:48:20Z"
+                return [soccer_parent, soccer_day2]
+            return []
+
+        async def fetch_event_by_slug(self, slug: str) -> dict[str, Any] | None:
+            if slug == "epl-not-ars-2026-10-19-more-markets":
+                mm2 = copy.deepcopy(soccer_more_markets)
+                for m in mm2["markets"]:
+                    m["conditionId"] = m["conditionId"] + "_d2"
+                    m["positionIds"] = [p + "_d2" for p in m["positionIds"]]
+                    m["clobTokenIds"] = [c + "_d2" for c in m["clobTokenIds"]]
+                    m["closedTime"] = "2026-10-19T17:48:20Z"
+                return mm2
+            return None
+
+        async def fetch_price_candles(
+            self,
+            clob_token_id: str,
+            *,
+            start_ts: int,
+            end_ts: int,
+            fidelity: int = 5,
+        ) -> list[tuple[int, float]]:
+            _ = clob_token_id
+            self.seen_fidelities.add(fidelity)
+            step = fidelity * 60
+            return [
+                (t, 0.35 + 0.25 * math.sin((t - start_ts) / 7200.0))
+                for t in range(start_ts, end_ts, step)
+            ]
+
+        async def close(self) -> None:
+            return None
+
+    mock_client = _MockClient()
+    pop_legs, ingest_stats = asyncio.run(
+        collect_official_sports_5m_dataset(
+            sports=("nba", "soccer", "football"),
+            max_events_per_day=2,
+            max_events_per_sport=10,
+            min_event_volume_usd=250_000.0,
+            min_market_volume_usd=20_000.0,
+            lookback_hours=24.0,
+            min_bars_per_leg=24,
+            client=mock_client,  # type: ignore[arg-type]
+        )
+    )
+    assert mock_client.seen_fidelities == {5}
+    assert ingest_stats.max_events_single_day == 2
+    assert ingest_stats.events_skipped_daily_cap == 1  # soccer_parent capped on 2026-10-18
+    assert ingest_stats.events_skipped_illiquid == 1  # nba_low filtered
+    assert ingest_stats.events_skipped_non_game == 1  # futures_event filtered
+    assert ingest_stats.soccer_more_markets_merged == 1
+    assert ingest_stats.events_populated_by_sport == {"nba": 2, "soccer": 1}
+    assert len(pop_legs) == 2 * 3 + 5  # 6 NBA legs + 5 Soccer legs (3 ML + O/U 2.5 + BTTS)
+
+    # Combo builder MUST NEVER pair mutually exclusive same-negRiskMarketID Soccer ML legs
+    combos = build_historical_combo_grid(
+        pop_legs,
+        max_same_event_combos=30,
+        max_shared_theme_combos=0,
+        max_cross_event_combos=10,
+        min_pre_bars=18,
+        seed=42,
+    )
+    assert len(combos) >= 4
+    for c in combos:
+        neg_ids = [leg.meta.neg_risk_market_id for leg in c.legs if leg.meta.neg_risk_market_id]
+        assert len(neg_ids) == len(set(neg_ids))
+
+    # Write 5m Parquet and verify trigger/conn_id tags and causal calibration with 5m grid
+    write_historical_candles_parquet(tmp_path, pop_legs, combos, fidelity_min=5)
+    snap_files = sorted((tmp_path / "normalized" / "leg_snapshots").rglob("*.parquet"))
+    assert snap_files
+    snap_tbl = pq.read_table(snap_files[0], columns=["trigger", "conn_id"])
+    assert set(snap_tbl["trigger"].to_pylist()) == {"official_5m_candle"}
+    assert set(snap_tbl["conn_id"].to_pylist()) == {"polymarket_official_clob_5m"}
+
+    leg_metas, bars_by_leg, loaded_combos = load_historical_combos_from_parquet(tmp_path)
+    cfg = load_config("config/default.toml")
+    cal_5m = run_historical_1m_calibration(
+        cfg,
+        leg_metas,
+        bars_by_leg,
+        loaded_combos,
+        run_grid_sweep=True,
+        bar_resolution_min=5,
+    )
+    assert cal_5m.bar_resolution_min == 5
+    assert {g.bar_interval_s for g in cal_5m.hyperparam_grid} == {300, 900, 1800}
+
+    # Verify bounded-RAM streaming batch writer replaces stale normalized data cleanly
+    stream_dir = tmp_path / "streamed"
+    s_stats, c_stats, s_combos = asyncio.run(
+        stream_official_sports_5m_to_parquet(
+            stream_dir,
+            sports=("nba", "soccer", "football"),
+            end_date_min="2026-10-18T00:00:00Z",
+            max_events_per_day=2,
+            max_events_per_sport=10,
+            min_event_volume_usd=250_000.0,
+            min_market_volume_usd=20_000.0,
+            lookback_hours=24.0,
+            min_bars_per_leg=24,
+            batch_games=1,
+            clean_existing=True,
+            client=mock_client,  # type: ignore[arg-type]
+        )
+    )
+    assert s_stats.total_events_populated == 3
+    assert s_stats.total_legs_populated == 11
+    assert c_stats.rows_written > 0
+    assert len(s_combos) >= 2
+    s_metas, s_bars, s_loaded = load_historical_combos_from_parquet(stream_dir)
+    assert len(s_metas) == 11
+    assert len(s_loaded) == len(s_combos)
+    assert len(s_bars) >= 2

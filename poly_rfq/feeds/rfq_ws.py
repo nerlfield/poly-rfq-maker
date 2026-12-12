@@ -242,6 +242,7 @@ class CombosRFQListener:
 
         backoff = self.config.reconnect_min_backoff_s
         while not self._stop_event.is_set():
+            t0 = time.monotonic()
             try:
                 await self._run_single_connection(conn_id)
                 backoff = self.config.reconnect_min_backoff_s
@@ -251,6 +252,8 @@ class CombosRFQListener:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if (time.monotonic() - t0) >= 30.0:
+                    backoff = self.config.reconnect_min_backoff_s
                 self.reconnects += 1
                 jitter = random.uniform(0.0, min(1.0, backoff * 0.25))
                 delay = min(self.config.reconnect_max_backoff_s, backoff) + jitter

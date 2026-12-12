@@ -1,10 +1,11 @@
-"""Official Polymarket historical 1-minute candle & Gamma settlement ingestor (zero third-party vendors).
+"""Official Polymarket historical CLOB candle (1m / 5m) & Gamma settlement ingestor (zero third-party vendors).
 
 Uses strictly official Polymarket public REST APIs:
   - Gamma API (`https://gamma-api.polymarket.com/events?closed=true`) for resolved multi-market
-    events, leg metadata, Exchange v3 `positionIds`, and exact binary / 0.5 / LFMP settlements.
-  - CLOB API (`https://clob.polymarket.com/prices-history?fidelity=1`) for 1-minute historical
-    mid-price series strictly prior to event resolution.
+    events, leg metadata, Exchange v3 `positionIds`, Soccer `-more-markets` sibling markets, and
+    exact binary / 0.5 / LFMP settlements.
+  - CLOB API (`https://clob.polymarket.com/prices-history?fidelity=5` or `fidelity=1`) for
+    historical mid-price bars strictly prior to event resolution.
 
 Outputs directly into `poly-rfq-maker`'s normalized Parquet tables (`leg_metadata`, `leg_snapshots`,
 `settlements`, `rfq_requests`, `rfq_legs`, `rfq_trades`) via `ingest_external_bar_archive()` so the
@@ -16,13 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import gc
 import hashlib
 import json
 import logging
 import math
+import os
 import random
+import shutil
+import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -64,12 +70,69 @@ SPORTS_PRIORITY_SUBTYPES = (
     "spread",
     "total",
     "btts",
+    "both_teams_to_score",
     "first_half_moneyline",
     "first_half_spread",
     "first_half_total",
     "team_total",
+    "prop",
     "player_prop",
 )
+
+# Priority order for mainstream liquid sports (Gamma API tag slugs)
+NORMAL_SPORTS_TAGS: tuple[str, ...] = ("nba", "soccer", "nfl")
+SPORT_TAG_ALIASES: dict[str, str] = {
+    "football": "nfl",
+    "american_football": "nfl",
+    "american-football": "nfl",
+    "basketball": "nba",
+    "epl": "soccer",
+}
+_SIBLING_EVENT_SUFFIXES: tuple[str, ...] = ("-more-markets", "-exact-score")
+
+
+def normalize_sport_tags(sports: Sequence[str]) -> tuple[str, ...]:
+    """Normalize sport names/aliases (e.g. 'football' -> 'nfl') preserving priority order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in sports:
+        key = str(raw).strip().lower()
+        if not key:
+            continue
+        canonical = SPORT_TAG_ALIASES.get(key, key)
+        if canonical not in seen:
+            seen.add(canonical)
+            out.append(canonical)
+    return tuple(out)
+
+
+@dataclass(slots=True)
+class SportsIngestStats:
+    """Summary counters for official Polymarket sports 5m historical ingestion."""
+
+    fidelity_min: int = 5
+    sports_priority: list[str] = field(default_factory=list)
+    max_events_per_day: int = 500
+    min_event_volume_usd: float = 250_000.0
+    min_market_volume_usd: float = 20_000.0
+    events_selected_by_sport: dict[str, int] = field(default_factory=dict)
+    events_populated_by_sport: dict[str, int] = field(default_factory=dict)
+    legs_selected_by_sport: dict[str, int] = field(default_factory=dict)
+    legs_populated_by_sport: dict[str, int] = field(default_factory=dict)
+    bars_populated_by_sport: dict[str, int] = field(default_factory=dict)
+    soccer_more_markets_merged: int = 0
+    events_skipped_illiquid: int = 0
+    events_skipped_non_game: int = 0
+    events_skipped_daily_cap: int = 0
+    legs_filtered_illiquid: int = 0
+    unique_utc_days: int = 0
+    max_events_single_day: int = 0
+    total_events_populated: int = 0
+    total_legs_populated: int = 0
+    total_bars_populated: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(slots=True)
@@ -188,7 +251,12 @@ def estimate_live_spread_priors(
     return priors
 
 
-def _enrich_nested_market(ev: dict[str, Any], m: dict[str, Any]) -> dict[str, Any]:
+def _enrich_nested_market(
+    ev: dict[str, Any],
+    m: dict[str, Any],
+    *,
+    force_parent_event: bool = False,
+) -> dict[str, Any]:
     """Attach parent Gamma event fields onto a nested market dict so parse_gamma_market_legs works identically."""
     ev_stub = {
         "id": ev.get("id"),
@@ -199,30 +267,51 @@ def _enrich_nested_market(ev: dict[str, Any], m: dict[str, Any]) -> dict[str, An
         "live": False,
     }
     enriched = dict(m)
-    if not enriched.get("events"):
+    if force_parent_event or not enriched.get("events"):
         enriched["events"] = [ev_stub]
-    if not enriched.get("tags") and ev.get("tags"):
+    if force_parent_event and ev.get("tags"):
+        existing_tags = list(_parse_json_list(enriched.get("tags")))
+        parent_tags = list(_parse_json_list(ev.get("tags")))
+        enriched["tags"] = parent_tags + existing_tags
+    elif not enriched.get("tags") and ev.get("tags"):
         enriched["tags"] = ev.get("tags")
-    if not enriched.get("category") and ev.get("category"):
+    if (force_parent_event or not enriched.get("category")) and ev.get("category"):
         enriched["category"] = ev.get("category")
     return enriched
+
+
+def is_sports_game_event(event: dict[str, Any]) -> bool:
+    """Return True if a Gamma event is an actual sports match (not futures, -more-markets, or -exact-score)."""
+    slug = str(event.get("slug") or "").strip().lower()
+    if slug.endswith(_SIBLING_EVENT_SUFFIXES):
+        return False
+    raw_markets = event.get("markets") or []
+    return any(isinstance(m, dict) and bool(m.get("sportsMarketType")) for m in raw_markets)
 
 
 def select_resolved_event_legs(
     event: dict[str, Any],
     *,
-    max_markets_per_event: int = 5,
+    max_markets_per_event: int | None = 5,
     min_market_volume_usd: float = 5_000.0,
+    keep_all_neg_risk: bool = False,
+    require_sports_game: bool = False,
+    extra_markets: Sequence[dict[str, Any]] | None = None,
 ) -> list[HistoricalLegSeries]:
-    """Select compatible resolved YES legs from one closed Gamma event.
+    """Select resolved YES/primary legs from one closed Gamma event (plus optional sibling markets).
 
-    Enforces at most ONE market per `negRiskMarketID` so within-event multi-leg combos are
-    structurally compatible (never pairing mutually exclusive single-winner outcomes) while
-    capturing true same-game sports markets (ML + spread + total + BTTS + 1H + prop) and
-    multi-strike / multi-deadline crypto, politics, and geopolitics ladders.
+    When `keep_all_neg_risk=False` (default), enforces at most ONE market per `negRiskMarketID` so
+    within-event multi-leg subsets are pre-filtered for compatibility.
+    When `keep_all_neg_risk=True` and `max_markets_per_event=None` (used for sports 5m all-legs
+    archival), retains EVERY liquid resolved leg of the match — including all 3 outcomes of Soccer
+    3-way Moneyline and all merged `-more-markets` legs — while downstream combo construction still
+    strictly prevents pairing mutually exclusive legs sharing `negRiskMarketID`.
     """
     raw_markets = event.get("markets") or []
-    if len(raw_markets) < 2:
+    extra_list = list(extra_markets) if extra_markets else []
+    if require_sports_game and not is_sports_game_event(event):
+        return []
+    if len(raw_markets) + len(extra_list) < 2:
         return []
 
     ev_title = str(event.get("title") or event.get("slug") or "")
@@ -233,10 +322,14 @@ def select_resolved_event_legs(
     candidates: list[tuple[int, float, HistoricalLegSeries]] = []
     seen_neg_risk: dict[str, tuple[float, int]] = {}
 
-    for m in raw_markets:
-        if not isinstance(m, dict) or not m.get("closed"):
+    tagged_markets: list[tuple[dict[str, Any], bool]] = [
+        (m, False) for m in raw_markets if isinstance(m, dict)
+    ] + [(m, True) for m in extra_list if isinstance(m, dict)]
+
+    for m, is_extra in tagged_markets:
+        if not m.get("closed"):
             continue
-        m_enriched = _enrich_nested_market(event, m)
+        m_enriched = _enrich_nested_market(event, m, force_parent_event=is_extra)
         res = extract_gamma_resolution(m_enriched)
         if not res:
             continue
@@ -247,7 +340,7 @@ def select_resolved_event_legs(
         parsed = parse_gamma_market_legs(m_enriched)
         if not parsed:
             continue
-        # Use primary outcome leg (index 0, typically YES / Team A / Over)
+        # Use primary outcome leg (index 0, typically YES / Team A / Over); complement is 1 - p(t)
         meta, clob_id = parsed[0]
         if meta.leg_position_id not in res or not clob_id:
             continue
@@ -265,8 +358,7 @@ def select_resolved_event_legs(
         # Keep only markets with valid pre-close timestamps
         ref_start_s = min(m_start_s, m_closed_s) if m_start_s > 0 else m_closed_s
 
-        # Track best-volume representative per negRiskMarketID so we never pair mutually exclusive legs
-        if meta.neg_risk_market_id:
+        if not keep_all_neg_risk and meta.neg_risk_market_id:
             prev = seen_neg_risk.get(meta.neg_risk_market_id)
             if prev is not None and prev[0] >= vol:
                 continue
@@ -297,20 +389,33 @@ def select_resolved_event_legs(
             )
         )
 
-    # Filter down to the winning representative for each negRiskMarketID
-    kept_indices = {idx for _, idx in seen_neg_risk.values()}
-    filtered: list[tuple[int, float, HistoricalLegSeries]] = []
-    for i, item in enumerate(candidates):
-        leg = item[2]
-        if leg.meta.neg_risk_market_id and i not in kept_indices:
-            continue
-        filtered.append(item)
+    if keep_all_neg_risk:
+        filtered = candidates
+    else:
+        kept_indices = {idx for _, idx in seen_neg_risk.values()}
+        filtered = [
+            item
+            for i, item in enumerate(candidates)
+            if not (item[2].meta.neg_risk_market_id and i not in kept_indices)
+        ]
 
     if len(filtered) < 2:
         return []
 
-    # For sports, pick at most 1 market per subtype first so we span ML + spread + total + BTTS + prop
     filtered.sort(key=lambda x: (x[0], x[1]))
+
+    # Unlimited mode: return every liquid resolved leg deduplicated by condition_id
+    if max_markets_per_event is None or max_markets_per_event <= 0:
+        selected_all: list[HistoricalLegSeries] = []
+        seen_conds_all: set[str] = set()
+        for _, _, leg in filtered:
+            if leg.meta.leg_condition_id in seen_conds_all:
+                continue
+            seen_conds_all.add(leg.meta.leg_condition_id)
+            selected_all.append(leg)
+        return selected_all if len(selected_all) >= 2 else []
+
+    # Capped mode: for sports, pick at most 1 market per subtype first to span ML + spread + total + BTTS + prop
     selected: list[HistoricalLegSeries] = []
     seen_subtypes: set[str] = set()
     seen_conds: set[str] = set()
@@ -367,7 +472,7 @@ class OfficialHistoryClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _get_json(self, url: str, params: dict[str, Any], retries: int = 3) -> Any:
+    async def _get_json(self, url: str, params: dict[str, Any], retries: int = 4) -> Any:
         for attempt in range(retries):
             async with self._sem:
                 try:
@@ -395,6 +500,7 @@ class OfficialHistoryClient:
         *,
         tag_slug: str,
         end_date_min: str = "2026-06-01T00:00:00Z",
+        end_date_max: str | None = None,
         limit: int = 50,
         offset: int = 0,
         order: str = "volume",
@@ -408,22 +514,34 @@ class OfficialHistoryClient:
             "limit": min(100, max(1, limit)),
             "offset": max(0, offset),
         }
+        if end_date_max:
+            params["end_date_max"] = end_date_max
         data = await self._get_json(self.gamma_url, params)
         if not isinstance(data, list):
             return []
         return [e for e in data if isinstance(e, dict)]
 
-    async def fetch_1m_candles(
+    async def fetch_event_by_slug(self, slug: str) -> dict[str, Any] | None:
+        """Fetch a single Gamma event by exact slug (used to merge Soccer `<slug>-more-markets`)."""
+        if not slug:
+            return None
+        data = await self._get_json(self.gamma_url, {"slug": slug})
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        return None
+
+    async def fetch_price_candles(
         self,
         clob_token_id: str,
         *,
         start_ts: int,
         end_ts: int,
-        fidelity: int = 1,
+        fidelity: int = 5,
     ) -> list[tuple[int, float]]:
-        """Fetch official 1-minute CLOB price bars in `[start_ts, end_ts]` (auto-chunking <=13d)."""
+        """Fetch official CLOB price candles (`fidelity` minutes) in `[start_ts, end_ts]`."""
         if not clob_token_id or end_ts <= start_ts:
             return []
+        step_s = max(60, int(fidelity) * 60)
         by_ts: dict[int, float] = {}
         cur = start_ts
         while cur < end_ts:
@@ -448,8 +566,228 @@ class OfficialHistoryClient:
                         continue
                     if math.isfinite(p_val) and 0.0 <= p_val <= 1.0 and start_ts <= t_val <= end_ts:
                         by_ts[t_val] = p_val
-            cur = chunk_end + 60
+            cur = chunk_end + step_s
         return sorted(by_ts.items(), key=lambda x: x[0])
+
+    async def fetch_1m_candles(
+        self,
+        clob_token_id: str,
+        *,
+        start_ts: int,
+        end_ts: int,
+        fidelity: int = 1,
+    ) -> list[tuple[int, float]]:
+        """Backward-compatible wrapper around `fetch_price_candles(..., fidelity=1)`."""
+        return await self.fetch_price_candles(
+            clob_token_id,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            fidelity=fidelity,
+        )
+
+
+def _event_closed_utc_day(event: dict[str, Any]) -> str:
+    ts_s = _parse_iso_seconds(event.get("closedTime") or event.get("endDate"))
+    if ts_s <= 0:
+        return "unknown"
+    return dt.datetime.fromtimestamp(ts_s, tz=dt.UTC).strftime("%Y-%m-%d")
+
+
+async def collect_official_sports_5m_dataset(
+    *,
+    sports: Sequence[str] = NORMAL_SPORTS_TAGS,
+    end_date_min: str = "2026-10-01T00:00:00Z",
+    fidelity: int = 5,
+    lookback_hours: float = 72.0,
+    max_events_per_day: int = 500,
+    max_events_per_sport: int | None = 50,
+    min_event_volume_usd: float = 250_000.0,
+    min_market_volume_usd: float = 20_000.0,
+    min_bars_per_leg: int = 24,
+    max_pages_per_sport: int = 15,
+    max_concurrency: int = 12,
+    client: OfficialHistoryClient | None = None,
+) -> tuple[list[HistoricalLegSeries], SportsIngestStats]:
+    """Collect ALL liquid resolved legs & official 5-minute CLOB candles for mainstream sports.
+
+    Prioritizes normal sports in order (default: `nba`, `soccer`, `nfl`; `'football'` maps to `'nfl'`),
+    filters out non-game futures and illiquid events/legs, enforces a strict UTC daily event cap
+    (`max_events_per_day`, default `500`), and merges Soccer `<slug>-more-markets` sibling events
+    under the parent match's `event_id`.
+    """
+    sport_order = normalize_sport_tags(sports) or NORMAL_SPORTS_TAGS
+    stats = SportsIngestStats(
+        fidelity_min=int(fidelity),
+        sports_priority=list(sport_order),
+        max_events_per_day=int(max_events_per_day),
+        min_event_volume_usd=float(min_event_volume_usd),
+        min_market_volume_usd=float(min_market_volume_usd),
+    )
+
+    owns_client = client is None
+    active_client = client or OfficialHistoryClient(max_concurrency=max_concurrency)
+    try:
+        seen_event_ids: set[str] = set()
+        events_per_day: dict[str, int] = defaultdict(int)
+        admitted_events: list[tuple[str, dict[str, Any]]] = []
+
+        for sport in sport_order:
+            sport_cap = (
+                int(max_events_per_sport)
+                if max_events_per_sport is not None and max_events_per_sport > 0
+                else None
+            )
+            sport_selected = 0
+            offset = 0
+            for _page in range(max(1, max_pages_per_sport)):
+                if sport_cap is not None and sport_selected >= sport_cap:
+                    break
+                events = await active_client.fetch_closed_events(
+                    tag_slug=sport,
+                    end_date_min=end_date_min,
+                    limit=100,
+                    offset=offset,
+                    order="volume",
+                )
+                if not events:
+                    break
+                offset += len(events)
+                reached_illiquid_tail = False
+                for ev in events:
+                    ev_id = str(ev.get("id") or "")
+                    if not ev_id or ev_id in seen_event_ids:
+                        continue
+                    ev_vol = float(ev.get("volume") or 0.0)
+                    if ev_vol < min_event_volume_usd:
+                        stats.events_skipped_illiquid += 1
+                        reached_illiquid_tail = True
+                        break
+                    if not is_sports_game_event(ev):
+                        stats.events_skipped_non_game += 1
+                        continue
+                    day_utc = _event_closed_utc_day(ev)
+                    if max_events_per_day > 0 and events_per_day[day_utc] >= max_events_per_day:
+                        stats.events_skipped_daily_cap += 1
+                        continue
+                    seen_event_ids.add(ev_id)
+                    events_per_day[day_utc] += 1
+                    admitted_events.append((sport, ev))
+                    sport_selected += 1
+                    if sport_cap is not None and sport_selected >= sport_cap:
+                        break
+                if reached_illiquid_tail or len(events) < 100:
+                    break
+
+        # Concurrently fetch Soccer sibling `<slug>-more-markets` events so each match includes BTTS/O-U/Spreads
+        async def _load_extra_markets(sport: str, ev: dict[str, Any]) -> list[dict[str, Any]]:
+            if sport != "soccer":
+                return []
+            slug = str(ev.get("slug") or "").strip()
+            if not slug or slug.endswith(_SIBLING_EVENT_SUFFIXES):
+                return []
+            sibling = await active_client.fetch_event_by_slug(f"{slug}-more-markets")
+            if sibling and isinstance(sibling.get("markets"), list):
+                return [m for m in sibling["markets"] if isinstance(m, dict)]
+            return []
+
+        extra_lists = await asyncio.gather(
+            *(_load_extra_markets(sport, ev) for sport, ev in admitted_events)
+        )
+
+        selected_legs: list[HistoricalLegSeries] = []
+        sport_by_event_id: dict[str, str] = {}
+        day_by_event_id: dict[str, str] = {}
+
+        for (sport, ev), extra_mkts in zip(admitted_events, extra_lists, strict=True):
+            if extra_mkts:
+                stats.soccer_more_markets_merged += 1
+            raw_total = len(ev.get("markets") or []) + len(extra_mkts)
+            legs = select_resolved_event_legs(
+                ev,
+                max_markets_per_event=None,
+                min_market_volume_usd=min_market_volume_usd,
+                keep_all_neg_risk=True,
+                require_sports_game=True,
+                extra_markets=extra_mkts,
+            )
+            stats.legs_filtered_illiquid += max(0, raw_total - len(legs))
+            if len(legs) < 2:
+                continue
+            ev_id = str(ev.get("id") or "")
+            sport_by_event_id[ev_id] = sport
+            day_by_event_id[ev_id] = _event_closed_utc_day(ev)
+            stats.events_selected_by_sport[sport] = stats.events_selected_by_sport.get(sport, 0) + 1
+            stats.legs_selected_by_sport[sport] = stats.legs_selected_by_sport.get(sport, 0) + len(
+                legs
+            )
+            selected_legs.extend(legs)
+
+        log.info(
+            "Selected %d liquid sports legs across %d games (soccer -more-markets merged=%d): %s",
+            len(selected_legs),
+            sum(stats.events_selected_by_sport.values()),
+            stats.soccer_more_markets_merged,
+            dict(stats.events_selected_by_sport),
+        )
+
+        async def _populate_leg(leg: HistoricalLegSeries) -> HistoricalLegSeries | None:
+            end_ts = leg.closed_ts_s
+            start_ts = max(0, end_ts - int(lookback_hours * 3600))
+            bars = await active_client.fetch_price_candles(
+                leg.clob_token_id,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                fidelity=fidelity,
+            )
+            if len(bars) < min_bars_per_leg:
+                return None
+            leg.bars_1m = bars
+            return leg
+
+        results = await asyncio.gather(*(_populate_leg(leg) for leg in selected_legs))
+        populated_raw = [leg for leg in results if leg is not None]
+
+        # Retain only games that kept >= 2 populated liquid legs
+        by_event: dict[str, list[HistoricalLegSeries]] = defaultdict(list)
+        for leg in populated_raw:
+            by_event[leg.meta.event_id].append(leg)
+
+        populated: list[HistoricalLegSeries] = []
+        pop_days: dict[str, int] = defaultdict(int)
+        for ev_id, ev_legs in by_event.items():
+            if len(ev_legs) < 2:
+                continue
+            sport = sport_by_event_id.get(ev_id, "sports")
+            populated.extend(ev_legs)
+            stats.events_populated_by_sport[sport] = (
+                stats.events_populated_by_sport.get(sport, 0) + 1
+            )
+            stats.legs_populated_by_sport[sport] = stats.legs_populated_by_sport.get(
+                sport, 0
+            ) + len(ev_legs)
+            stats.bars_populated_by_sport[sport] = stats.bars_populated_by_sport.get(
+                sport, 0
+            ) + sum(len(leg.bars_1m) for leg in ev_legs)
+            pop_days[day_by_event_id.get(ev_id, "unknown")] += 1
+
+        stats.unique_utc_days = len(pop_days)
+        stats.max_events_single_day = max(pop_days.values()) if pop_days else 0
+        stats.total_events_populated = sum(stats.events_populated_by_sport.values())
+        stats.total_legs_populated = len(populated)
+        stats.total_bars_populated = sum(len(leg.bars_1m) for leg in populated)
+
+        log.info(
+            "Populated official %dm candles: %d games | %d legs | %d bars (max %d games/day)",
+            fidelity,
+            stats.total_events_populated,
+            stats.total_legs_populated,
+            stats.total_bars_populated,
+            stats.max_events_single_day,
+        )
+        return populated, stats
+    finally:
+        if owns_client:
+            await active_client.close()
 
 
 async def collect_official_1m_dataset(
@@ -646,6 +984,8 @@ def build_historical_combo_grid(
     max_same_event_combos: int = 180,
     max_shared_theme_combos: int = 80,
     max_cross_event_combos: int = 100,
+    min_pre_bars: int = 20,
+    max_pairs_per_event: int = 4,
     seed: int = 42,
 ) -> list[HistoricalComboSpec]:
     """Construct balanced, strictly pre-outcome 2-leg & 3-leg combos across all dependence classes."""
@@ -673,7 +1013,7 @@ def build_historical_combo_grid(
         if len(neg_ids) != len(set(neg_ids)):
             return False
 
-        eval_res = _pick_pre_outcome_eval_ts(combo_legs)
+        eval_res = _pick_pre_outcome_eval_ts(combo_legs, min_pre_bars=min_pre_bars)
         if eval_res is None:
             return False
         eval_ts_s, eval_probs = eval_res
@@ -716,24 +1056,68 @@ def build_historical_combo_grid(
     for _ev_id, ev_legs in ev_items:
         if len(ev_legs) < 2:
             continue
-        # 2-leg pairs within event (cap per event so one huge event never dominates)
+        # Prioritize subtype-diverse pairs (e.g. ML + spread, ML + total, spread + total, ML + BTTS)
+        # while avoiding mutually exclusive legs sharing the same negRiskMarketID.
+        ev_ordered = list(ev_legs)
+        rng.shuffle(ev_ordered)
+        ev_ordered.sort(key=lambda leg: -leg.market_volume_usd)
+        pair_candidates: list[tuple[int, HistoricalLegSeries, HistoricalLegSeries]] = []
+        for i in range(len(ev_ordered)):
+            for j in range(i + 1, len(ev_ordered)):
+                a, b = ev_ordered[i], ev_ordered[j]
+                if (
+                    a.meta.neg_risk_market_id
+                    and a.meta.neg_risk_market_id == b.meta.neg_risk_market_id
+                ):
+                    continue
+                same_sub = 1 if a.meta.subtype == b.meta.subtype else 0
+                pair_candidates.append((same_sub, a, b))
+        pair_candidates.sort(key=lambda item: item[0])
+
         per_ev = 0
-        for i in range(len(ev_legs)):
-            for j in range(i + 1, len(ev_legs)):
-                if same_event_count >= max_same_event_combos or per_ev >= 4:
-                    break
-                if _try_add((ev_legs[i], ev_legs[j]), "same_event", "se2"):
-                    same_event_count += 1
-                    per_ev += 1
-            if same_event_count >= max_same_event_combos or per_ev >= 4:
+        for _, a, b in pair_candidates:
+            if same_event_count >= max_same_event_combos or per_ev >= max_pairs_per_event:
                 break
-        # Add one 3-leg same-event combo if available
-        if (
-            len(ev_legs) >= 3
-            and same_event_count < max_same_event_combos
-            and _try_add((ev_legs[0], ev_legs[1], ev_legs[2]), "same_event", "se3")
-        ):
-            same_event_count += 1
+            if _try_add((a, b), "same_event", "se2"):
+                same_event_count += 1
+                per_ev += 1
+
+        # Add one valid 3-leg same-event combo spanning compatible legs if available
+        if len(ev_ordered) >= 3 and same_event_count < max_same_event_combos:
+            triple_added = False
+            reps: list[HistoricalLegSeries] = []
+            seen_sub: set[str] = set()
+            seen_neg: set[str] = set()
+            for leg in ev_ordered:
+                if leg.meta.neg_risk_market_id and leg.meta.neg_risk_market_id in seen_neg:
+                    continue
+                if leg.meta.subtype not in seen_sub:
+                    reps.append(leg)
+                    seen_sub.add(leg.meta.subtype)
+                    if leg.meta.neg_risk_market_id:
+                        seen_neg.add(leg.meta.neg_risk_market_id)
+            if len(reps) < 3:
+                for leg in ev_ordered:
+                    if leg in reps:
+                        continue
+                    if leg.meta.neg_risk_market_id and leg.meta.neg_risk_market_id in seen_neg:
+                        continue
+                    reps.append(leg)
+                    if leg.meta.neg_risk_market_id:
+                        seen_neg.add(leg.meta.neg_risk_market_id)
+                    if len(reps) >= 5:
+                        break
+            for i in range(min(len(reps), 5)):
+                for j in range(i + 1, min(len(reps), 5)):
+                    for k in range(j + 1, min(len(reps), 5)):
+                        if _try_add((reps[i], reps[j], reps[k]), "same_event", "se3"):
+                            same_event_count += 1
+                            triple_added = True
+                            break
+                    if triple_added:
+                        break
+                if triple_added:
+                    break
 
     # 2. Shared-theme cross-event combos (overlapping non-sports events sharing category/tags)
     shared_count = 0
@@ -787,40 +1171,110 @@ def build_historical_combo_grid(
     return combos
 
 
-def write_historical_1m_parquet(
-    data_dir: str | Path,
+def _write_leg_snapshots_daily_parquet(
+    base: Path,
     legs: list[HistoricalLegSeries],
-    combos: list[HistoricalComboSpec],
     *,
-    spread_priors: dict[str, tuple[float, float]] | None = None,
-    market_clearing_spread: float = 0.025,
-) -> CompactionStats:
-    """Persist official 1m historical candles, Gamma metadata/settlements, and combo grid to Parquet.
-
-    Uses columnar PyArrow arrays partitioned by UTC date for `leg_snapshots` so 2.5M+ official 1m
-    candles write in ~2 seconds and <150 MB RAM (zero multi-million Python dict allocation).
-    """
-    import os
-    import shutil
-    import time
-
+    priors: dict[str, tuple[float, float]],
+    fidelity_min: int = 1,
+    batch_idx: int = 0,
+) -> tuple[int, int]:
+    """Stream official CLOB bars for `legs` into daily-partitioned atomic Zstd-3 Parquet files."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     from poly_rfq.storage.schemas import TABLE_SCHEMAS
 
-    _ = market_clearing_spread
-    priors = spread_priors or DEFAULT_SPREAD_PRIORS
-    base = Path(data_dir)
-    base.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(base).free / (1024**3) < 0.2:
-        return CompactionStats(paused_low_disk=True)
+    cadence_tag = f"{int(fidelity_min)}m"
+    trigger_label = f"official_{cadence_tag}_candle"
+    conn_label = f"polymarket_official_clob_{cadence_tag}"
+    snap_schema = TABLE_SCHEMAS["leg_snapshots"]
 
-    earliest_bar_ns = (
-        min(leg.bars_1m[0][0] for leg in legs if leg.bars_1m) * 1_000_000_000
-        if legs
-        else 1_700_000_000_000_000_000
-    )
+    day_pids: dict[str, list[str]] = defaultdict(list)
+    day_ts: dict[str, list[int]] = defaultdict(list)
+    day_mid: dict[str, list[float]] = defaultdict(list)
+    day_sp: dict[str, list[float]] = defaultdict(list)
+    day_dep: dict[str, list[float]] = defaultdict(list)
+
+    day_cache: dict[int, str] = {}
+    for leg in legs:
+        pid = leg.meta.leg_position_id
+        sp, dep = priors.get(leg.meta.category, priors.get("other", (0.025, 300.0)))
+        for ts_s, mid in leg.bars_1m:
+            day_idx = ts_s // 86_400
+            d_str = day_cache.get(day_idx)
+            if d_str is None:
+                d_str = dt.datetime.fromtimestamp(day_idx * 86_400, tz=dt.UTC).strftime("%Y-%m-%d")
+                day_cache[day_idx] = d_str
+            day_pids[d_str].append(pid)
+            day_ts[d_str].append(ts_s)
+            day_mid[d_str].append(mid)
+            day_sp[d_str].append(sp)
+            day_dep[d_str].append(dep)
+
+    files_written = 0
+    rows_written = 0
+    for d_str in sorted(day_pids.keys()):
+        n = len(day_pids[d_str])
+        ts_arr = np.asarray(day_ts.pop(d_str), dtype=np.int64)
+        mid_arr = np.clip(np.asarray(day_mid.pop(d_str), dtype=np.float64), 0.001, 0.999)
+        sp_arr = np.asarray(day_sp.pop(d_str), dtype=np.float64)
+        dep_arr = np.asarray(day_dep.pop(d_str), dtype=np.float64)
+        bid_arr = np.maximum(0.001, mid_arr - 0.5 * sp_arr)
+        ask_arr = np.minimum(0.999, mid_arr + 0.5 * sp_arr)
+        real_sp_arr = ask_arr - bid_arr
+        ts_ms_arr = ts_arr * 1000
+        ts_ns_arr = ts_arr * 1_000_000_000
+        pids_list = day_pids.pop(d_str)
+
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array(pids_list, type=pa.string()),
+                pa.array(bid_arr, type=pa.float64()),
+                pa.array(ask_arr, type=pa.float64()),
+                pa.array(mid_arr, type=pa.float64()),
+                pa.array(mid_arr, type=pa.float64()),
+                pa.array(mid_arr, type=pa.float64()),
+                pa.array(dep_arr, type=pa.float64()),
+                pa.array(dep_arr, type=pa.float64()),
+                pa.array(real_sp_arr, type=pa.float64()),
+                pa.array(mid_arr, type=pa.float64()),
+                pa.array(np.full(n, 0.01, dtype=np.float64), type=pa.float64()),
+                pa.array(np.zeros(n, dtype=np.float64), type=pa.float64()),
+                pa.array([trigger_label] * n, type=pa.string()),
+                pa.array(ts_ms_arr, type=pa.int64()),
+                pa.array(ts_ns_arr, type=pa.int64()),
+                pa.array(ts_ns_arr, type=pa.int64()),
+                pa.array([conn_label] * n, type=pa.string()),
+            ],
+            schema=snap_schema,
+        )
+        dest_dir = base / "normalized" / "leg_snapshots" / f"date={d_str}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        tag = hashlib.blake2b(
+            f"{d_str}:{batch_idx}:{n}:{time.time_ns()}".encode(), digest_size=4
+        ).hexdigest()
+        tmp_path = dest_dir / f"part_{batch_idx:04d}_{cadence_tag}_{tag}.parquet.tmp"
+        final_path = dest_dir / f"part_{batch_idx:04d}_{cadence_tag}_{tag}.parquet"
+        pq.write_table(tbl, tmp_path, compression="zstd", compression_level=3)
+        os.replace(tmp_path, final_path)
+        files_written += 1
+        rows_written += n
+
+    return files_written, rows_written
+
+
+def _write_metadata_and_combos_parquet(
+    base: Path,
+    legs: list[HistoricalLegSeries],
+    combos: list[HistoricalComboSpec],
+    *,
+    earliest_bar_ns: int,
+    fidelity_min: int = 1,
+) -> CompactionStats:
+    cadence_tag = f"{int(fidelity_min)}m"
+    trigger_label = f"official_{cadence_tag}_candle"
+    session_label = f"official_{cadence_tag}_history"
 
     leg_meta_rows: list[dict[str, Any]] = []
     for leg in legs:
@@ -884,8 +1338,8 @@ def write_historical_1m_parquet(
                 "exchange_ts_ms": eval_ms,
                 "recv_ts_ns": eval_ns,
                 "write_ts_ns": eval_ns,
-                "conn_id": "official_1m_history",
-                "session_id": "official_1m_history",
+                "conn_id": session_label,
+                "session_id": session_label,
             }
         )
         for idx, leg in enumerate(c.legs):
@@ -919,8 +1373,7 @@ def write_historical_1m_parquet(
             }
         )
 
-    # Write small metadata/combo/settlement tables via standard archive helper (zero fake rfq_trades)
-    stats = ingest_external_bar_archive(
+    return ingest_external_bar_archive(
         data_dir=base,
         leg_metadata_rows=leg_meta_rows,
         bar_snapshot_rows=(),
@@ -928,81 +1381,368 @@ def write_historical_1m_parquet(
         rfq_request_rows=rfq_req_rows,
         rfq_legs_rows=rfq_leg_rows,
         rfq_trade_rows=(),
-        bar_resolution_label="official_1m_candle",
+        bar_resolution_label=trigger_label,
     )
 
-    # Stream official 1m bars directly into monthly/daily columnar Zstd-3 Parquet (low RSS)
-    snap_schema = TABLE_SCHEMAS["leg_snapshots"]
-    # Group compact tuples (pid, ts_s, mid, sp, dep) by UTC date string in columnar chunks
-    # Store compact numeric arrays per day to avoid millions of Python dicts
-    day_pids: dict[str, list[str]] = defaultdict(list)
-    day_ts: dict[str, list[int]] = defaultdict(list)
-    day_mid: dict[str, list[float]] = defaultdict(list)
-    day_sp: dict[str, list[float]] = defaultdict(list)
-    day_dep: dict[str, list[float]] = defaultdict(list)
 
-    day_cache: dict[int, str] = {}
-    for leg in legs:
-        pid = leg.meta.leg_position_id
-        sp, dep = priors.get(leg.meta.category, priors.get("other", (0.025, 300.0)))
-        for ts_s, mid in leg.bars_1m:
-            day_idx = ts_s // 86_400
-            d_str = day_cache.get(day_idx)
-            if d_str is None:
-                d_str = dt.datetime.fromtimestamp(day_idx * 86_400, tz=dt.UTC).strftime("%Y-%m-%d")
-                day_cache[day_idx] = d_str
-            day_pids[d_str].append(pid)
-            day_ts[d_str].append(ts_s)
-            day_mid[d_str].append(mid)
-            day_sp[d_str].append(sp)
-            day_dep[d_str].append(dep)
+def write_historical_1m_parquet(
+    data_dir: str | Path,
+    legs: list[HistoricalLegSeries],
+    combos: list[HistoricalComboSpec],
+    *,
+    spread_priors: dict[str, tuple[float, float]] | None = None,
+    market_clearing_spread: float = 0.025,
+    fidelity_min: int = 1,
+) -> CompactionStats:
+    """Persist official historical CLOB candles (1m or 5m), Gamma metadata/settlements, and combo grid to Parquet.
 
-    for d_str in sorted(day_pids.keys()):
-        n = len(day_pids[d_str])
-        ts_arr = np.asarray(day_ts.pop(d_str), dtype=np.int64)
-        mid_arr = np.clip(np.asarray(day_mid.pop(d_str), dtype=np.float64), 0.001, 0.999)
-        sp_arr = np.asarray(day_sp.pop(d_str), dtype=np.float64)
-        dep_arr = np.asarray(day_dep.pop(d_str), dtype=np.float64)
-        bid_arr = np.maximum(0.001, mid_arr - 0.5 * sp_arr)
-        ask_arr = np.minimum(0.999, mid_arr + 0.5 * sp_arr)
-        real_sp_arr = ask_arr - bid_arr
-        ts_ms_arr = ts_arr * 1000
-        ts_ns_arr = ts_arr * 1_000_000_000
-        pids_list = day_pids.pop(d_str)
+    Uses columnar PyArrow arrays partitioned by UTC date for `leg_snapshots` so millions of official
+    candles write in seconds and <150 MB RAM (zero multi-million Python dict allocation).
+    """
+    _ = market_clearing_spread
+    priors = spread_priors or DEFAULT_SPREAD_PRIORS
+    base = Path(data_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(base).free / (1024**3) < 0.2:
+        return CompactionStats(paused_low_disk=True)
 
-        tbl = pa.Table.from_arrays(
-            [
-                pa.array(pids_list, type=pa.string()),
-                pa.array(bid_arr, type=pa.float64()),
-                pa.array(ask_arr, type=pa.float64()),
-                pa.array(mid_arr, type=pa.float64()),
-                pa.array(mid_arr, type=pa.float64()),
-                pa.array(mid_arr, type=pa.float64()),
-                pa.array(dep_arr, type=pa.float64()),
-                pa.array(dep_arr, type=pa.float64()),
-                pa.array(real_sp_arr, type=pa.float64()),
-                pa.array(mid_arr, type=pa.float64()),
-                pa.array(np.full(n, 0.01, dtype=np.float64), type=pa.float64()),
-                pa.array(np.zeros(n, dtype=np.float64), type=pa.float64()),
-                pa.array(["official_1m_candle"] * n, type=pa.string()),
-                pa.array(ts_ms_arr, type=pa.int64()),
-                pa.array(ts_ns_arr, type=pa.int64()),
-                pa.array(ts_ns_arr, type=pa.int64()),
-                pa.array(["polymarket_official_clob_1m"] * n, type=pa.string()),
-            ],
-            schema=snap_schema,
-        )
-        dest_dir = base / "normalized" / "leg_snapshots" / f"date={d_str}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        tag = hashlib.blake2b(f"{d_str}:{n}:{time.time_ns()}".encode(), digest_size=4).hexdigest()
-        tmp_path = dest_dir / f"part_0000_1m_{tag}.parquet.tmp"
-        final_path = dest_dir / f"part_0000_1m_{tag}.parquet"
-        pq.write_table(tbl, tmp_path, compression="zstd", compression_level=3)
-        os.replace(tmp_path, final_path)
-        stats.files_processed += 1
-        stats.rows_written += n
+    earliest_bar_ns = (
+        min(leg.bars_1m[0][0] for leg in legs if leg.bars_1m) * 1_000_000_000
+        if legs and any(leg.bars_1m for leg in legs)
+        else 1_700_000_000_000_000_000
+    )
 
+    stats = _write_metadata_and_combos_parquet(
+        base,
+        legs,
+        combos,
+        earliest_bar_ns=earliest_bar_ns,
+        fidelity_min=fidelity_min,
+    )
+    f_snap, r_snap = _write_leg_snapshots_daily_parquet(
+        base,
+        legs,
+        priors=priors,
+        fidelity_min=fidelity_min,
+        batch_idx=0,
+    )
+    stats.files_processed += f_snap
+    stats.rows_written += r_snap
     return stats
+
+
+write_historical_candles_parquet = write_historical_1m_parquet
+
+
+async def stream_official_sports_5m_to_parquet(
+    data_dir: str | Path,
+    *,
+    sports: Sequence[str] = NORMAL_SPORTS_TAGS,
+    end_date_min: str = "2026-06-01T00:00:00Z",
+    end_date_max: str | None = None,
+    fidelity: int = 5,
+    lookback_hours: float = 72.0,
+    max_events_per_day: int = 500,
+    max_events_per_sport: int | None = None,
+    min_event_volume_usd: float = 250_000.0,
+    min_market_volume_usd: float = 20_000.0,
+    min_bars_per_leg: int = 24,
+    max_pages_per_sport: int = 80,
+    max_concurrency: int = 16,
+    batch_games: int = 50,
+    spread_priors: dict[str, tuple[float, float]] | None = None,
+    max_same_event_combos: int = 600,
+    max_cross_event_combos: int = 200,
+    max_pairs_per_event: int = 2,
+    clean_existing: bool = True,
+    seed: int = 42,
+    client: OfficialHistoryClient | None = None,
+) -> tuple[SportsIngestStats, CompactionStats, list[HistoricalComboSpec]]:
+    """Stream ALL liquid sports legs & 5m candles page-by-page to daily Parquet (<180 MB peak RSS).
+
+    Never accumulates raw Gamma event JSON dicts in RAM: fetches one page (`<= batch_games` events),
+    parses liquid legs (merging Soccer `<slug>-more-markets`), discards raw JSON immediately, fetches
+    official 5m CLOB candles, flushes daily Zstd-3 Parquet, frees bar arrays, and calls `gc.collect()`.
+    """
+    sport_order = normalize_sport_tags(sports) or NORMAL_SPORTS_TAGS
+    stats = SportsIngestStats(
+        fidelity_min=int(fidelity),
+        sports_priority=list(sport_order),
+        max_events_per_day=int(max_events_per_day),
+        min_event_volume_usd=float(min_event_volume_usd),
+        min_market_volume_usd=float(min_market_volume_usd),
+    )
+    priors = spread_priors or DEFAULT_SPREAD_PRIORS
+    base = Path(data_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(base).free / (1024**3) < 0.5:
+        return stats, CompactionStats(paused_low_disk=True), []
+
+    min_closed_s = _parse_iso_seconds(end_date_min)
+    max_closed_s = _parse_iso_seconds(end_date_max) if end_date_max else 0
+    page_limit = min(50, max(10, int(batch_games)))
+    owns_client = client is None
+    active_client = client or OfficialHistoryClient(max_concurrency=max_concurrency)
+
+    try:
+        seen_event_ids: set[str] = set()
+        events_per_day: dict[str, int] = defaultdict(int)
+        all_leg_stubs: list[HistoricalLegSeries] = []
+        same_event_combos: list[HistoricalComboSpec] = []
+        cross_reservoir: list[HistoricalLegSeries] = []
+        pop_days: dict[str, int] = defaultdict(int)
+        earliest_bar_s = 0
+        total_snap_files = 0
+        total_snap_rows = 0
+        cleaned_dir = False
+        batch_idx = 0
+        games_seen_counter = 0
+
+        async def _load_extra(sport: str, ev: dict[str, Any]) -> list[dict[str, Any]]:
+            if sport != "soccer":
+                return []
+            slug = str(ev.get("slug") or "").strip()
+            if not slug or slug.endswith(_SIBLING_EVENT_SUFFIXES):
+                return []
+            sibling = await active_client.fetch_event_by_slug(f"{slug}-more-markets")
+            if sibling and isinstance(sibling.get("markets"), list):
+                return [m for m in sibling["markets"] if isinstance(m, dict)]
+            return []
+
+        async def _populate(leg: HistoricalLegSeries) -> HistoricalLegSeries | None:
+            end_ts = leg.closed_ts_s
+            start_ts = max(0, end_ts - int(lookback_hours * 3600))
+            bars = await active_client.fetch_price_candles(
+                leg.clob_token_id,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                fidelity=fidelity,
+            )
+            if len(bars) < min_bars_per_leg:
+                return None
+            leg.bars_1m = bars
+            return leg
+
+        for sport in sport_order:
+            sport_cap = (
+                int(max_events_per_sport)
+                if max_events_per_sport is not None and max_events_per_sport > 0
+                else None
+            )
+            sport_selected = 0
+            offset = 0
+
+            for page_num in range(1, max(1, max_pages_per_sport) + 1):
+                if sport_cap is not None and sport_selected >= sport_cap:
+                    break
+                fetch_kwargs: dict[str, Any] = {
+                    "tag_slug": sport,
+                    "end_date_min": end_date_min,
+                    "limit": page_limit,
+                    "offset": offset,
+                    "order": "volume",
+                }
+                if end_date_max is not None:
+                    fetch_kwargs["end_date_max"] = end_date_max
+                events = await active_client.fetch_closed_events(**fetch_kwargs)
+                if not events:
+                    break
+                n_raw_page = len(events)
+                offset += n_raw_page
+
+                page_admitted: list[dict[str, Any]] = []
+                reached_illiquid_tail = False
+                for ev in events:
+                    ev_id = str(ev.get("id") or "")
+                    if not ev_id or ev_id in seen_event_ids:
+                        continue
+                    ev_vol = float(ev.get("volume") or 0.0)
+                    if ev_vol < min_event_volume_usd:
+                        stats.events_skipped_illiquid += 1
+                        reached_illiquid_tail = True
+                        break
+                    if not is_sports_game_event(ev):
+                        stats.events_skipped_non_game += 1
+                        continue
+                    ev_closed_s = _parse_iso_seconds(ev.get("closedTime") or ev.get("endDate"))
+                    if min_closed_s > 0 and 0 < ev_closed_s < min_closed_s:
+                        continue
+                    if max_closed_s > 0 and ev_closed_s >= max_closed_s:
+                        continue
+                    day_utc = _event_closed_utc_day(ev)
+                    if max_events_per_day > 0 and events_per_day[day_utc] >= max_events_per_day:
+                        stats.events_skipped_daily_cap += 1
+                        continue
+                    seen_event_ids.add(ev_id)
+                    events_per_day[day_utc] += 1
+                    page_admitted.append(ev)
+                    sport_selected += 1
+                    if sport_cap is not None and sport_selected >= sport_cap:
+                        break
+                del events
+
+                if page_admitted:
+                    if clean_existing and not cleaned_dir:
+                        norm_dir = base / "normalized"
+                        if norm_dir.exists():
+                            shutil.rmtree(norm_dir)
+                        cleaned_dir = True
+
+                    extra_lists = await asyncio.gather(
+                        *(_load_extra(sport, ev) for ev in page_admitted)
+                    )
+                    batch_selected: list[HistoricalLegSeries] = []
+                    day_by_ev: dict[str, str] = {}
+                    for ev, extra_mkts in zip(page_admitted, extra_lists, strict=True):
+                        if extra_mkts:
+                            stats.soccer_more_markets_merged += 1
+                        raw_total = len(ev.get("markets") or []) + len(extra_mkts)
+                        legs = select_resolved_event_legs(
+                            ev,
+                            max_markets_per_event=None,
+                            min_market_volume_usd=min_market_volume_usd,
+                            keep_all_neg_risk=True,
+                            require_sports_game=True,
+                            extra_markets=extra_mkts,
+                        )
+                        stats.legs_filtered_illiquid += max(0, raw_total - len(legs))
+                        if len(legs) < 2:
+                            continue
+                        ev_id = str(ev.get("id") or "")
+                        day_by_ev[ev_id] = _event_closed_utc_day(ev)
+                        stats.events_selected_by_sport[sport] = (
+                            stats.events_selected_by_sport.get(sport, 0) + 1
+                        )
+                        stats.legs_selected_by_sport[sport] = stats.legs_selected_by_sport.get(
+                            sport, 0
+                        ) + len(legs)
+                        batch_selected.extend(legs)
+                    # Free raw Gamma event dicts immediately before fetching CLOB bars
+                    del page_admitted, extra_lists
+                    gc.collect()
+
+                    pop_res = await asyncio.gather(*(_populate(leg) for leg in batch_selected))
+                    del batch_selected
+                    by_ev: dict[str, list[HistoricalLegSeries]] = defaultdict(list)
+                    for leg in pop_res:
+                        if leg is not None:
+                            by_ev[leg.meta.event_id].append(leg)
+                    del pop_res
+
+                    batch_pop: list[HistoricalLegSeries] = []
+                    for ev_id, ev_legs in by_ev.items():
+                        if len(ev_legs) < 2:
+                            continue
+                        games_seen_counter += 1
+                        batch_pop.extend(ev_legs)
+                        stats.events_populated_by_sport[sport] = (
+                            stats.events_populated_by_sport.get(sport, 0) + 1
+                        )
+                        stats.legs_populated_by_sport[sport] = stats.legs_populated_by_sport.get(
+                            sport, 0
+                        ) + len(ev_legs)
+                        b_cnt = sum(len(leg.bars_1m) for leg in ev_legs)
+                        stats.bars_populated_by_sport[sport] = (
+                            stats.bars_populated_by_sport.get(sport, 0) + b_cnt
+                        )
+                        pop_days[day_by_ev.get(ev_id, "unknown")] += 1
+                        for leg in ev_legs:
+                            if leg.bars_1m and (
+                                earliest_bar_s == 0 or leg.bars_1m[0][0] < earliest_bar_s
+                            ):
+                                earliest_bar_s = leg.bars_1m[0][0]
+                        if games_seen_counter % 4 == 1 and len(cross_reservoir) < 300:
+                            cross_reservoir.append(
+                                max(ev_legs, key=lambda item: item.market_volume_usd)
+                            )
+
+                    if batch_pop:
+                        f_b, r_b = _write_leg_snapshots_daily_parquet(
+                            base,
+                            batch_pop,
+                            priors=priors,
+                            fidelity_min=fidelity,
+                            batch_idx=batch_idx,
+                        )
+                        total_snap_files += f_b
+                        total_snap_rows += r_b
+
+                        # Sample same-event combos across every page so all months are represented
+                        batch_combos = build_historical_combo_grid(
+                            batch_pop,
+                            max_same_event_combos=max(12, max_same_event_combos // 15),
+                            max_shared_theme_combos=0,
+                            max_cross_event_combos=0,
+                            min_pre_bars=18,
+                            max_pairs_per_event=max_pairs_per_event,
+                            seed=seed + batch_idx,
+                        )
+                        same_event_combos.extend(batch_combos)
+
+                        res_ids = {id(leg) for leg in cross_reservoir}
+                        for leg in batch_pop:
+                            if id(leg) not in res_ids:
+                                leg.bars_1m = []
+                            all_leg_stubs.append(leg)
+
+                    batch_idx += 1
+                    gc.collect()
+                    log.info(
+                        "[%s page %d] flushed -> totals: %d games | %d legs | %d 5m bars",
+                        sport,
+                        page_num,
+                        sum(stats.events_populated_by_sport.values()),
+                        len(all_leg_stubs),
+                        total_snap_rows,
+                    )
+
+                if reached_illiquid_tail or n_raw_page < page_limit:
+                    break
+
+        if not all_leg_stubs:
+            return stats, CompactionStats(), []
+
+        rng = random.Random(seed)
+        if len(same_event_combos) > max_same_event_combos:
+            rng.shuffle(same_event_combos)
+            same_event_combos = same_event_combos[:max_same_event_combos]
+
+        cross_combos = build_historical_combo_grid(
+            cross_reservoir,
+            max_same_event_combos=0,
+            max_shared_theme_combos=0,
+            max_cross_event_combos=max_cross_event_combos,
+            min_pre_bars=18,
+            seed=seed + 999,
+        )
+        for leg in cross_reservoir:
+            leg.bars_1m = []
+
+        combos = same_event_combos + cross_combos
+        combos.sort(key=lambda c: (c.eval_ts_s, c.rfq_id))
+
+        stats.unique_utc_days = len(pop_days)
+        stats.max_events_single_day = max(pop_days.values()) if pop_days else 0
+        stats.total_events_populated = sum(stats.events_populated_by_sport.values())
+        stats.total_legs_populated = len(all_leg_stubs)
+        stats.total_bars_populated = total_snap_rows
+
+        earliest_ns = (
+            earliest_bar_s * 1_000_000_000 if earliest_bar_s > 0 else 1_700_000_000_000_000_000
+        )
+        comp_stats = _write_metadata_and_combos_parquet(
+            base,
+            all_leg_stubs,
+            combos,
+            earliest_bar_ns=earliest_ns,
+            fidelity_min=fidelity,
+        )
+        comp_stats.files_processed += total_snap_files
+        comp_stats.rows_written += total_snap_rows
+        return stats, comp_stats, combos
+    finally:
+        if owns_client:
+            await active_client.close()
 
 
 def load_historical_combos_from_parquet(

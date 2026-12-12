@@ -109,9 +109,11 @@ class HistoricalCalibrationReport:
     by_category: list[SegmentCalibrationRow] = field(default_factory=list)
     hyperparam_grid: list[HyperparamGridPoint] = field(default_factory=list)
     predictions_default: list[ComboEvalPrediction] = field(default_factory=list)
+    bar_resolution_min: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "bar_resolution_min": self.bar_resolution_min,
             "n_legs": self.n_legs,
             "n_bars_1m": self.n_bars_1m,
             "n_combos": self.n_combos,
@@ -447,13 +449,15 @@ def run_historical_1m_calibration(
     combos: list[dict[str, Any]],
     *,
     run_grid_sweep: bool = True,
+    bar_resolution_min: int = 1,
+    grid_bar_intervals: tuple[int, ...] | None = None,
 ) -> HistoricalCalibrationReport:
-    """Compare 5 causal correlation models & bar/shrinkage grid on real 1m candles + Gamma settlements."""
+    """Compare 5 causal correlation models & bar/shrinkage grid on real CLOB candles + Gamma settlements."""
     model_specs: list[tuple[str, dict[str, Any]]] = [
         ("Naive Independent (prod p_i)", {"mode": "independent", "copula_family": "gaussian"}),
         ("Layer A Structural Prior Only", {"mode": "prior_only", "copula_family": "gaussian"}),
         (
-            "Layer B Causal 1m/5m Empirical Only",
+            f"Layer B Causal {bar_resolution_min}m Empirical Only",
             {"mode": "shrinkage", "shrinkage_n0": 1e-6, "copula_family": "gaussian"},
         ),
         (
@@ -480,19 +484,25 @@ def run_historical_1m_calibration(
         _summarize_model(label, preds_by_name[label], naive_preds) for label, _ in model_specs
     ]
 
+    intervals = (
+        grid_bar_intervals
+        if grid_bar_intervals is not None
+        else ((300, 900, 1800) if bar_resolution_min >= 5 else (60, 300, 900))
+    )
+
     grid_points: list[HyperparamGridPoint] = []
     if run_grid_sweep and naive_preds:
         naive_brier = float(
             np.mean([_brier(p.naive_prob, p.realized_payout_yes) for p in naive_preds])
         )
-        for bar_s in (60, 300, 900):
+        for bar_s in intervals:
             for n0 in (6.0, 12.0, 24.0, 48.0):
                 cfg = copy.deepcopy(base_cfg)
                 cfg.correlation.mode = "shrinkage"
                 cfg.correlation.bar_interval_s = bar_s
                 cfg.correlation.shrinkage_n0 = n0
-                # Scale max_bars_per_leg so 1m bars still cover ~48h lookback cleanly
-                cfg.correlation.max_bars_per_leg = max(288, int((48 * 3600) // bar_s))
+                # Scale max_bars_per_leg so bars cover ~48-72h lookback cleanly
+                cfg.correlation.max_bars_per_leg = max(288, int((72 * 3600) // bar_s))
                 g_preds = evaluate_model_causally(cfg, leg_metas, bars_by_leg, combos)
                 if not g_preds:
                     continue
@@ -524,15 +534,17 @@ def run_historical_1m_calibration(
         by_category=_summarize_segments(default_preds, lambda p: p.category_bucket),
         hyperparam_grid=grid_points,
         predictions_default=default_preds,
+        bar_resolution_min=int(bar_resolution_min),
     )
 
 
 def format_calibration_markdown(report: HistoricalCalibrationReport) -> str:
+    res_m = int(report.bar_resolution_min)
     lines = [
-        "# Official Polymarket 1m Candle & Real Gamma Settlement Calibration",
+        f"# Official Polymarket {res_m}m Candle & Real Gamma Settlement Calibration",
         "",
-        "- **Data source:** 100% official Polymarket public APIs (`gamma-api.polymarket.com/events?closed=true` + `clob.polymarket.com/prices-history?fidelity=1`, zero third-party vendors)",
-        f"- **Dataset size:** `{report.n_unique_events}` resolved multi-market events | `{report.n_legs}` resolved legs | `{report.n_bars_1m:,}` official 1-minute CLOB candles | `{report.n_combos}` strictly pre-outcome multi-leg combos",
+        f"- **Data source:** 100% official Polymarket public APIs (`gamma-api.polymarket.com/events?closed=true` + `clob.polymarket.com/prices-history?fidelity={res_m}`, zero third-party vendors)",
+        f"- **Dataset size:** `{report.n_unique_events}` resolved multi-market events | `{report.n_legs}` resolved legs | `{report.n_bars_1m:,}` official {res_m}-minute CLOB candles (in evaluated combo legs) | `{report.n_combos}` strictly pre-outcome multi-leg combos",
         "",
         "## 1. Model Comparison (Proper Scoring Rules vs. Realized Gamma Settlements)",
         "| Model | n | Mean Pred | Realized | Bias (R-P) | Brier | BSS vs Naive | Log-Loss | Δ Log-Loss (95% Event-Cluster CI) | Mean |ρ| | Mean n_eff |",
@@ -583,7 +595,7 @@ def format_calibration_markdown(report: HistoricalCalibrationReport) -> str:
         lines.extend(
             [
                 "",
-                "## 4. Bar Cadence & Empirical-Bayes Shrinkage Grid Sweep (Official 1m Bars)",
+                f"## 4. Bar Cadence & Empirical-Bayes Shrinkage Grid Sweep (Official {res_m}m Bars)",
                 "| Bar Interval (s) | Shrinkage n0 | Brier Score | BSS vs Naive | Log-Loss | Mean n_eff |",
                 "|---:|---:|---:|---:|---:|---:|",
             ]

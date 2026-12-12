@@ -20,6 +20,7 @@ import httpx
 
 from poly_rfq.config import FeedsConfig
 from poly_rfq.fixed_point import multiplicative_settlement
+from poly_rfq.pricing.physics import extract_match_key, parse_clean_line
 from poly_rfq.types import LegMeta, Settlement
 
 log = logging.getLogger(__name__)
@@ -186,13 +187,20 @@ def infer_subtype_and_line(
     """Infer market subtype (moneyline/spread/total/prop/strike/binary) and numeric line if any."""
     smt = sports_market_type.lower().strip()
     text = f"{slug} {title}".lower()
-    line_val: float | None = None
-    m_line = re.search(r"([+-]?\d+(?:\.\d+)?)", title)
-    if m_line:
-        try:
-            line_val = float(m_line.group(1))
-        except ValueError:
-            line_val = None
+    # Clean line parser: avoids '1st Half' -> 1.0 and team years like 'Como 1907' -> 1907.0
+    line_val: float | None = parse_clean_line(title, slug)
+    if line_val is None and category != "sports":
+        m_line = re.search(r"([+-]?\d+(?:\.\d+)?)", title)
+        if m_line:
+            try:
+                line_val = float(m_line.group(1))
+            except ValueError:
+                line_val = None
+
+    if "odd/even" in text:
+        return "odd_even", None
+    if "corner" in text and category == "sports":
+        return "corners", line_val
 
     if smt:
         if "spread" in smt or "handicap" in smt:
@@ -207,16 +215,26 @@ def infer_subtype_and_line(
 
     if category == "sports":
         if "both teams to score" in text or "btts" in text:
-            return "both_teams_to_score", None
-        if any(k in text for k in ("spread", "handicap", " -", " +")):
+            return (
+                "both_teams_to_score_first_half"
+                if ("1st half" in text or "first half" in text)
+                else "both_teams_to_score"
+            ), None
+        if (
+            "spread:" in text
+            or "-spread-" in slug.lower()
+            or "handicap" in text
+            or re.search(r"\([+-]\d+(?:\.\d+)?\)", title)
+        ):
             return "spread", line_val
         if any(k in text for k in ("o/u", "over/under", "total", "over ", "under ")):
             if any(
-                k in text for k in ("points", "assists", "rebounds", "yards", "goals", "kills")
-            ) and ("player" in text or "star" in text):
+                k in title.lower()
+                for k in (": points", ": rebounds", ": assists", ": threes", ": yards")
+            ):
                 return "prop", line_val
             return "total", line_val
-        if any(k in text for k in ("win", "beat", " vs ", " vs.", "moneyline")):
+        if any(k in text for k in ("win", "beat", " vs ", " vs.", "moneyline", "draw")):
             return "moneyline", None
         return "prop", line_val
 
@@ -233,8 +251,8 @@ def infer_entity(outcome_side: str, title: str, slug: str, category: str) -> tup
     # Strip trailing spread/line numbers like "Lakers -4.5" or "Celtics +3.5" before normalizing
     cleaned_out = re.sub(r"\s*[+-]?\d+(?:\.\d+)?\s*$", "", outcome_side.strip())
     out_norm = re.sub(r"[^a-z0-9]+", "_", (cleaned_out or outcome_side).lower()).strip("_")
-    sign = -1 if out_norm in ("no", "under") else 1
-    if out_norm and out_norm not in ("yes", "no", "over", "under"):
+    sign = -1 if out_norm in ("no", "under", "even") else 1
+    if out_norm and out_norm not in ("yes", "no", "over", "under", "odd", "even"):
         return out_norm, sign
     if category == "crypto":
         low = f"{slug} {title}".lower()
@@ -292,6 +310,7 @@ class MarketCatalog:
         self._pos_to_clob: dict[str, str] = {}
         self._clob_to_pos: dict[str, str] = {}
         self._condition_to_positions: dict[str, list[str]] = {}
+        self._match_to_positions: dict[str, set[str]] = {}
         self._resolved_leg_outcomes: OrderedDict[str, float] = OrderedDict()
         self._tracked_combos: OrderedDict[str, tuple[str, ...]] = OrderedDict()
         self._priority_combos: OrderedDict[str, tuple[str, ...]] = OrderedDict()
@@ -308,9 +327,17 @@ class MarketCatalog:
             lst = self._condition_to_positions.setdefault(meta.leg_condition_id, [])
             if pid not in lst:
                 lst.append(pid)
+        mk = extract_match_key(meta)
+        self._match_to_positions.setdefault(mk, set()).add(pid)
 
         while len(self._legs) > self.max_legs:
             old_pid, old_meta = self._legs.popitem(last=False)
+            old_mk = extract_match_key(old_meta)
+            mset = self._match_to_positions.get(old_mk)
+            if mset is not None:
+                mset.discard(old_pid)
+                if not mset:
+                    self._match_to_positions.pop(old_mk, None)
             old_clob = self._pos_to_clob.pop(old_pid, None)
             if old_clob is not None and self._clob_to_pos.get(old_clob) == old_pid:
                 self._clob_to_pos.pop(old_clob, None)
@@ -387,6 +414,12 @@ class MarketCatalog:
 
     def get_positions_for_condition(self, condition_id: str) -> list[str]:
         return list(self._condition_to_positions.get(str(condition_id), ()))
+
+    def get_legs_for_match(self, match_key: str) -> list[LegMeta]:
+        pids = self._match_to_positions.get(match_key)
+        if not pids:
+            return []
+        return [self._legs[p] for p in pids if p in self._legs]
 
     def get_leg_resolution(self, leg_position_id: str) -> float | None:
         return self._resolved_leg_outcomes.get(str(leg_position_id))

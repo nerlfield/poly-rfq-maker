@@ -173,7 +173,7 @@ python scripts/run_bot.py --mode live --i-understand-live --config config/defaul
 | [`poly_rfq/execution/`](poly_rfq/execution/) | Exchange v3 EIP-712 + ERC-7739 signing & read-only `web3` preflight (`signing.py`), token buckets + 15%/1h Last Look guard + `RequesterBotFilter` (`rate_limit.py`), `PaperExecutor`, `LiveExecutor`, unified `bot.py` |
 | [`poly_rfq/backtest/`](poly_rfq/backtest/) | Strictly causal discrete-event `ReplayEngine` (streaming low-RAM Parquet loader), empirical `RFQ_TRADE` & logistic fill models, `BacktestReport` + 3-way market benchmark + regional latency & correlation sweeps (`metrics.py`), synthetic generator |
 | [`docs/RESEARCH_STRATEGY_SPEC.md`](docs/RESEARCH_STRATEGY_SPEC.md) | Quantitative research spec covering 4-surface scraping, anti-bot filtering, external 1s/bar historical archives, 3-way benchmarking, regional latency, and cross-category non-sports correlation roadmap |
-| [`notebooks/`](notebooks/) | Interactive Plotly research notebooks (`01_rfq_microstructure_eda.ipynb`, `02_pricing_and_correlation_analysis.ipynb`, `03_backtest_performance_and_risk.ipynb`, `04_historical_1m_settlement_calibration.ipynb`) |
+| [`notebooks/`](notebooks/) | Interactive Plotly research notebooks (`00_data_overview_and_live_stats.ipynb`, `01_rfq_microstructure_eda.ipynb`, `02_pricing_and_correlation_analysis.ipynb`, `03_backtest_performance_and_risk.ipynb`, `04_historical_1m_settlement_calibration.ipynb`) |
 | [`agent_docs/INDEX.md`](agent_docs/INDEX.md) | Curated AI-agent knowledge library covering exact venue endpoints, economics, infra learnings, and the Effectual Research method |
 
 ---
