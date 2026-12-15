@@ -232,5 +232,13 @@ data/
 *.lock
 KILL
 logs/
-reports/
+notes.md
+rust_replay/target/
+
+# Ignore ephemeral/large replay dumps, but keep the curated public HTML report & compact summaries
+reports/*
+!reports/poly_rfq_report.html
+!reports/desk_backtest_summary.csv
+!reports/desk_sweeps.json
+!reports/live_eda_summary.json
 
