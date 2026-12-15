@@ -2,7 +2,7 @@
 
 Market-making research toolkit, causal Rust+Python backtester, and live paper-trading desk for **Polymarket Combos** (multi-leg Request-for-Quote parlays).
 
-> **Start with the interactive report:** open [`reports/poly_rfq_report.html`](reports/poly_rfq_report.html) locally in any browser (dark mode, 7 tabs, self-contained HTML with all charts, Mermaid diagrams, and interactive correlation widgets).
+> **Interactive report:** view it live at **https://nerlfield.github.io/poly-rfq-maker/** (or open [`reports/poly_rfq_report.html`](reports/poly_rfq_report.html) locally — dark mode, 7 tabs, self-contained HTML with all charts, Mermaid diagrams, and interactive correlation widgets).
 
 ---
 
