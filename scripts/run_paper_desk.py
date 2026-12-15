@@ -9,7 +9,7 @@ Runs cleanly alongside existing `data/live` listeners into its own isolated `--d
   3. Writes complete logs to hourly UTC JSONL files (`jsonl/<stream>/YYYY-MM-DD_HH.jsonl`),
      auto-compresses closed hours into verified Zstd-3 Parquet (`parquet/<stream>/date=.../hour=....parquet`),
      and removes the compressed JSONL only after row-count verification passes.
-  4. Writes concise, plain-English 30-minute reports covering all 7 Totalis metrics (`reports/`).
+  4. Writes concise, plain-English 30-minute reports matching replay metrics (`reports/`).
   5. Hosts a calm, ADHD/BPD-friendly live Web Desk on `http://127.0.0.1:8787`.
 """
 
@@ -27,18 +27,18 @@ import sys
 import time
 import uuid
 from collections import deque
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import psutil
+import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from poly_rfq.config import AppConfig, load_config, load_credentials
+from poly_rfq.config import AppConfig, configure_desk_pricing, load_config, load_credentials
 from poly_rfq.execution.desk_ui import DeskWebServer
 from poly_rfq.execution.paper_desk import (
     AsyncHourlyLogSink,
@@ -54,9 +54,9 @@ from poly_rfq.execution.rate_limit import build_requester_bot_filter
 from poly_rfq.feeds.catalog import CatalogClient, MarketCatalog
 from poly_rfq.feeds.clob_ws import ClobMarketListener
 from poly_rfq.feeds.rfq_ws import CombosRFQListener, FatalAuthError
-from poly_rfq.fixed_point import e6_to_float
+from poly_rfq.fixed_point import e6_to_float, multiplicative_settlement
 from poly_rfq.pricing.correlation import CorrelationEstimator
-from poly_rfq.pricing.leg_fair import estimate_leg_fair
+from poly_rfq.pricing.leg_fair import bounded_book_mid, estimate_leg_fair
 from poly_rfq.pricing.physics import Soccer4DCalibrator, extract_match_key, parse_sport_from_meta
 from poly_rfq.types import LegBook, LegMeta, RFQRequest, RFQTrade, Settlement
 
@@ -113,6 +113,67 @@ def _short_leg_summary(metas: list[LegMeta | None], pids: tuple[str, ...]) -> st
     return " + ".join(parts)
 
 
+def _open_combos(trackers: list[StrategyTracker]) -> dict[str, tuple[str, ...]]:
+    return {
+        f.condition_id: f.leg_ids
+        for tracker in trackers
+        for f in tracker.open_fills
+        if f.condition_id and f.leg_ids
+    }
+
+
+def _recover_outcomes(
+    directory: Path, trackers: list[StrategyTracker], *, now_ns: int
+) -> dict[str, float]:
+    """Read the listener's normalized settlements for held combos as of this restart."""
+    if not directory.is_dir():
+        raise NotADirectoryError(directory)
+    expected = _open_combos(trackers)
+    if not expected:
+        return {}
+    latest_fill: dict[str, int] = {}
+    for tracker in trackers:
+        for f in tracker.open_fills:
+            latest_fill[f.condition_id] = max(latest_fill.get(f.condition_id, 0), f.filled_ts_ns)
+    columns = [
+        "condition_id",
+        "leg_position_ids_json",
+        "leg_outcomes_json",
+        "payout_yes",
+        "payout_no",
+        "recv_ts_ns",
+        "resolved_at_ms",
+    ]
+    known: dict[str, float] = {}
+    for path in sorted(directory.rglob("*.parquet")):
+        with pq.ParquetFile(path) as reader:
+            for batch in reader.iter_batches(columns=columns, batch_size=2048, use_threads=False):
+                for row in batch.to_pylist():
+                    cid = row.get("condition_id")
+                    if cid not in expected:
+                        continue
+                    ts = int(row["recv_ts_ns"])
+                    if not latest_fill[cid] <= ts <= now_ns:
+                        continue
+                    if row["resolved_at_ms"] * 1_000_000 > now_ns:
+                        continue
+                    ids = json.loads(row["leg_position_ids_json"])
+                    if sorted(ids) != sorted(expected[cid]):
+                        continue
+                    outcomes = json.loads(row["leg_outcomes_json"])
+                    yes, no, _ = multiplicative_settlement(outcomes)
+                    if (
+                        len(ids) != len(outcomes)
+                        or not abs(yes - row["payout_yes"]) <= 1e-9
+                        or not abs(no - row["payout_no"]) <= 1e-9
+                    ):
+                        raise ValueError(f"Inconsistent payout in {path.name} for {cid}")
+                    for lid, value in zip(ids, outcomes, strict=True):
+                        if known.setdefault(lid, value) != value:
+                            raise ValueError(f"Conflicting settlements for leg {lid}")
+    return known
+
+
 async def run_paper_desk(
     cfg: AppConfig,
     *,
@@ -126,6 +187,7 @@ async def run_paper_desk(
     print_quotes: bool = False,
     test_reconnect_after_s: float = 0.0,
     fresh: bool = False,
+    settlement_dir: Path | None = None,
 ) -> None:
     creds = load_credentials(env_path)
     if not creds.has_l2_auth:
@@ -143,18 +205,13 @@ async def run_paper_desk(
     started_ts_ns = time.time_ns()
     started_mono = time.monotonic()
 
-    # Keep pricing config aligned with verified M7 production settings
-    cfg.pricing.use_physics_m7 = True
-    cfg.pricing.reject_live_sports = True
-    cfg.pricing.max_trailing_jump_reject = 0.04
-    cfg.pricing.trailing_jump_window_s = 180.0
-    cfg.pricing.reject_unmodeled_same_game = True
-    # Calm pre-game CLOB books on an active WS only tick when prices move; 10m prevents false STALE_LEG rejects
-    cfg.pricing.max_leg_stale_ms_default = 600_000.0
-    # Follow Polymarket CLOB WS guidance (~500 tokens/socket) across up to 28 shards (14,000 legs, ~1 GB RAM total)
+    configure_desk_pricing(cfg.pricing)
+    # Follow Polymarket CLOB WS guidance (~500 tokens/socket) across up to 28 shards
+    # With binary YES/NO complement deduplication, 14,000 subscribed tokens cover up to 28,000 legs.
     cfg.feeds.clob_ws_tokens_per_socket = 500
     cfg.feeds.clob_ws_max_sockets = 28
     cfg.feeds.clob_ws_max_tracked_legs = 14_000
+    cfg.feeds.clob_ws_dedup_complements = True
 
     # Core components
     logger = HourlyParquetLogger(
@@ -164,22 +221,25 @@ async def run_paper_desk(
     )
     sink = AsyncHourlyLogSink(logger, max_queue=20_000)
     report_engine = ReportEngine(data_path)
-    catalog = MarketCatalog(max_legs=20_000)
+    catalog = MarketCatalog(max_legs=250_000)
     corr_est = CorrelationEstimator(cfg.correlation, cfg.pricing)
+    corr_est._max_legs_tracked = 60_000
     calibrator = Soccer4DCalibrator(bucket_seconds=120)
     proc = psutil.Process(os.getpid())
     proc.cpu_percent(interval=None)
 
     # Primary active strategy + 3 parallel shadow counterfactuals (for true live correlation sensitivity)
-    # quote_ttl_s=25.0 matches real Polymarket 10-15s RFQ_TRADE confirmation latency!
+    # quote_ttl_s=25.0 matches real Polymarket 10-15s RFQ_TRADE confirmation latency.
+    # Location-agnostic price-match rule: no artificial 50ms latency guard or Tokyo deadline penalty.
     primary = StrategyTracker(
         "m7_default",
         mode="m7",
         corr_shock=0.0,
         reject_unmodeled_se=True,
         reject_live_toxicity=True,
-        max_trailing_jump=0.04,
-        latency_guard_ms=50.0,
+        max_trailing_jump=0.0,
+        latency_guard_ms=0.0,
+        enforce_deadline=False,
         quote_ttl_s=25.0,
         is_primary=True,
     )
@@ -189,8 +249,9 @@ async def run_paper_desk(
         corr_shock=0.0,
         reject_unmodeled_se=False,
         reject_live_toxicity=True,
-        max_trailing_jump=0.04,
-        latency_guard_ms=50.0,
+        max_trailing_jump=0.0,
+        latency_guard_ms=0.0,
+        enforce_deadline=False,
         quote_ttl_s=25.0,
     )
     shadow_lo = StrategyTracker(
@@ -199,8 +260,9 @@ async def run_paper_desk(
         corr_shock=-0.15,
         reject_unmodeled_se=True,
         reject_live_toxicity=True,
-        max_trailing_jump=0.04,
-        latency_guard_ms=50.0,
+        max_trailing_jump=0.0,
+        latency_guard_ms=0.0,
+        enforce_deadline=False,
         quote_ttl_s=25.0,
     )
     shadow_hi = StrategyTracker(
@@ -209,12 +271,14 @@ async def run_paper_desk(
         corr_shock=+0.15,
         reject_unmodeled_se=True,
         reject_live_toxicity=True,
-        max_trailing_jump=0.04,
-        latency_guard_ms=50.0,
+        max_trailing_jump=0.0,
+        latency_guard_ms=0.0,
+        enforce_deadline=False,
         quote_ttl_s=25.0,
     )
     shadows = [shadow_naive, shadow_lo, shadow_hi]
     all_trackers = [primary, *shadows]
+    shadow_calibrators = {sh.name: Soccer4DCalibrator(bucket_seconds=120) for sh in shadows}
 
     # Bounded live UI ring buffers (keeps RAM lean even over multi-day runs)
     recent_decisions: deque[dict[str, Any]] = deque(maxlen=150)
@@ -257,9 +321,10 @@ async def run_paper_desk(
                 ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
                 ckpt_src = "checkpoint.json"
         if ckpt is None:
-            with contextlib.suppress(Exception):
-                ckpt = reconstruct_checkpoint_from_logs(data_path)
-                ckpt_src = "historical Parquet/JSONL logs"
+            ckpt = reconstruct_checkpoint_from_logs(data_path)
+            ckpt_src = "historical Parquet/JSONL logs"
+            if ckpt is None and checkpoint_path.exists():
+                raise ValueError("Cannot restore unreadable checkpoint without execution logs")
         if isinstance(ckpt, dict):
             if ckpt.get("started_ts_ns"):
                 started_ts_ns = int(ckpt["started_ts_ns"])
@@ -280,6 +345,18 @@ async def run_paper_desk(
                     infra_events.appendleft(item)
             for k, v in (ckpt.get("leg_resolutions") or {}).items():
                 leg_resolutions[str(k)] = float(v)
+            # Book recovered outcomes now, never backdate them into previous risk decisions.
+            restore_ns = time.time_ns()
+            if settlement_dir is not None:
+                recovered = _recover_outcomes(settlement_dir, all_trackers, now_ns=restore_ns)
+                for pid, value in recovered.items():
+                    if leg_resolutions.setdefault(pid, value) != value:
+                        raise ValueError(f"Checkpoint conflicts with settlement for leg {pid}")
+            for pid, value in leg_resolutions.items():
+                catalog.record_leg_resolution(pid, value)
+            for tracker in all_trackers:
+                tracker.settle_resolved_legs(leg_resolutions, now_ns=restore_ns)
+                tracker.update_open_marks({}, leg_resolutions=leg_resolutions)
             push_infra_event(
                 "RESTORE",
                 f"Restored state from {ckpt_src}: {primary.counts['quoted']:,} quotes, "
@@ -295,12 +372,15 @@ async def run_paper_desk(
     seen_leg_sig: dict[str, tuple[bool, str]] = {}
 
     def on_leg_metadata(meta: LegMeta, recv_ts_ns: int) -> None:
-        sig = (bool(meta.is_live), str(meta.combo_status))
+        sig = (bool(meta.is_live), str(meta.combo_status), int(meta.end_ts_ms))
         if seen_leg_sig.get(meta.leg_position_id) == sig:
             return
         if len(seen_leg_sig) > 30_000:
             seen_leg_sig.clear()
         seen_leg_sig[meta.leg_position_id] = sig
+        match_key = extract_match_key(meta)
+        for tracker in all_trackers:
+            tracker.restore_match_key(meta.leg_position_id, match_key)
         sink.write(
             "leg_metadata",
             {
@@ -308,7 +388,7 @@ async def run_paper_desk(
                 "leg_condition_id": meta.leg_condition_id,
                 "outcome_side": meta.outcome_side,
                 "event_id": meta.event_id,
-                "match_key": extract_match_key(meta),
+                "match_key": match_key,
                 "neg_risk_market_id": meta.neg_risk_market_id,
                 "category": meta.category,
                 "subtype": meta.subtype,
@@ -361,39 +441,24 @@ async def run_paper_desk(
 
     clob_listener_ref: list[ClobMarketListener] = []
 
-    def on_leg_resolved_from_poll(pid: str, outcome: float) -> None:
-        now_ns = time.time_ns()
+    def on_leg_resolved(pid: str, outcome: float) -> None:
         leg_resolutions[str(pid)] = float(outcome)
         if clob_listener_ref:
             clob_listener_ref[0].unsubscribe_position_ids([pid], mark_resolved=True)
-        settled_p = primary.settle_resolved_legs(leg_resolutions, now_ns=now_ns)
-        for sh in shadows:
-            sh.settle_resolved_legs(leg_resolutions, now_ns=now_ns)
-        if settled_p:
-            delta = sum(f.realized_pnl for f in settled_p)
-            push_infra_event(
-                "SETTLE",
-                f"Leg-sweep settled {len(settled_p)} fill(s) via leg {pid[:10]}: PnL {delta:+.2f}",
-            )
 
     catalog_client = CatalogClient(
         cfg.feeds,
         catalog,
         on_leg_metadata=on_leg_metadata,
         on_settlement=_apply_settlement,
-        on_leg_resolved=on_leg_resolved_from_poll,
+        on_leg_resolved=on_leg_resolved,
     )
 
     # --- CLOB WS Callbacks (live orderbook updates -> 3m jump tracker!) ---
     def on_book_update(book: LegBook) -> None:
-        if book.best_bid is None or book.best_ask is None or book.best_ask <= book.best_bid:
-            return
-        mid = (
-            book.vwap_mid_100
-            if (book.vwap_mid_100 is not None and 0.0 < book.vwap_mid_100 < 1.0)
-            else 0.5 * (book.best_bid + book.best_ask)
-        )
-        corr_est.update_leg_price(book.leg_position_id, float(mid), book.recv_ts_ns or time.time_ns())
+        mid = bounded_book_mid(book)
+        if mid is not None:
+            corr_est.update_leg_price(book.leg_position_id, mid, book.recv_ts_ns or time.time_ns())
 
     def on_clob_market_resolved(cond_id: str, event: dict[str, Any], recv_ts_ns: int) -> None:
         sink.write(
@@ -422,13 +487,16 @@ async def run_paper_desk(
     resolve_queue: asyncio.Queue[tuple[str, ...]] = asyncio.Queue(maxsize=4096)
 
     # Re-register restored open fills for priority settlement polling & CLOB tracking
-    if primary.open_fills:
-        restored_pids: list[str] = []
-        for f in primary.open_fills:
-            if f.condition_id and f.leg_ids:
-                catalog.register_combo(f.condition_id, f.leg_ids, priority=True)
-            restored_pids.extend(f.leg_ids)
-        uniq_pids = list(dict.fromkeys(restored_pids))
+    restored_combos = _open_combos(all_trackers)
+    mark_calibrator = Soccer4DCalibrator(bucket_seconds=120)
+    if restored_combos:
+        for cid, ids in restored_combos.items():
+            catalog.register_combo(cid, ids, priority=True)
+        uniq_pids = list(
+            dict.fromkeys(
+                lid for ids in restored_combos.values() for lid in ids if lid not in leg_resolutions
+            )
+        )
         for i in range(0, len(uniq_pids), 40):
             with contextlib.suppress(asyncio.QueueFull):
                 resolve_queue.put_nowait(tuple(uniq_pids[i : i + 40]))
@@ -557,7 +625,7 @@ async def run_paper_desk(
 
         for m in metas:
             book = leg_books_map.get(m.leg_position_id)
-            jump_3m = corr_est.recent_range_abs(m.leg_position_id, now_ns, window_s=180.0)
+            jump_3m = corr_est.recent_range_abs(m.leg_position_id, now_ns, window_s=cfg.pricing.trailing_jump_window_s)
             est = estimate_leg_fair(book, m, now_ns, cfg.pricing, recent_jump_abs=jump_3m)
             leg_snap_rows.append(
                 {
@@ -591,7 +659,7 @@ async def run_paper_desk(
             _log_decision(req, metas_opt, leg_snap_rows, res_p, {}, legs_summary, eval_ms, now_ns)
             return
 
-        # Evaluate active M7 4D Physics ONCE + reuse across 3 parallel shadow trackers
+        # Evaluate active M7 4D Physics ONCE + reuse across 3 parallel shadow trackers on the exact same clock
         res_p = primary.evaluate_rfq(
             req,
             metas,
@@ -612,7 +680,7 @@ async def run_paper_desk(
                 leg_probs,
                 leg_spreads,
                 trailing_jumps,
-                calibrator=calibrator,
+                calibrator=shadow_calibrators[sh.name],
                 match_legs_provider=catalog.get_legs_for_match,
                 leg_books=leg_books_map,
                 now_ns=now_ns,
@@ -673,7 +741,10 @@ async def run_paper_desk(
             "requestor_public_id": req.requestor_public_id,
             "direction": req.direction,
             "size_unit": req.size_unit,
-            "requested_value": round(e6_to_float(req.requested_value_e6), 4),
+            "requested_value": e6_to_float(req.requested_value_e6),
+            "submission_deadline_ms": req.submission_deadline_ms,
+            "ready_ts_ns": res_p.get("ready_ts_ns"),
+            "arrival_slack_ms": req.submission_slack_ns(now_ns) / 1e6,
             "n_legs": len(req.leg_position_ids),
             "leg_position_ids_json": json.dumps(list(req.leg_position_ids)),
             "market_type": mtype,
@@ -749,9 +820,12 @@ async def run_paper_desk(
 
         p_fill = primary.on_rfq_trade(tr, now_ns=now_ns)
         sh_fills = {}
+        sh_positions = {}
         for sh in shadows:
             sf = sh.on_rfq_trade(tr, now_ns=now_ns)
             sh_fills[sh.name] = sf is not None
+            if sf is not None:
+                sh_positions[sh.name] = sf.to_dict()
 
         rec = {
             "ts_ns": now_ns,
@@ -761,26 +835,32 @@ async def run_paper_desk(
             "condition_id": tr.condition_id,
             "direction": tr.direction,
             "n_legs": len(tr.leg_position_ids),
-            "leg_position_ids_json": json.dumps(list(tr.leg_position_ids)),
-            "trade_p": round(e6_to_float(tr.blended_price_e6), 5),
-            "trade_shares": round(e6_to_float(tr.size_e6), 3),
+            "leg_position_ids_json": json.dumps(p_fill.leg_ids if p_fill else tr.leg_position_ids),
+            "trade_p": e6_to_float(tr.blended_price_e6),
+            "trade_shares": e6_to_float(tr.size_e6),
             "executed_at_ms": tr.executed_at_ms,
             "primary_filled": p_fill is not None,
             "fill_id": p_fill.fill_id if p_fill else "",
+            "quote_id": p_fill.quote_id if p_fill else "",
+            "match_keys_json": json.dumps(p_fill.match_keys) if p_fill else "",
+            "shadow_positions_json": json.dumps(sh_positions, separators=(",", ":")),
             "market_type": p_fill.market_type if p_fill else "",
             "has_se": p_fill.has_se if p_fill else False,
             "model_tag": p_fill.model_tag if p_fill else "",
-            "fair_p": round(p_fill.fair_p, 5) if p_fill else None,
-            "quote_p": round(p_fill.quote_p, 5) if p_fill else None,
-            "winner_curse_gap": round(p_fill.winner_curse_gap, 5) if p_fill else None,
-            "fill_latency_ms": round(p_fill.fill_latency_ms, 2) if p_fill else None,
-            "fill_shares": round(p_fill.shares, 3) if p_fill else None,
-            "fill_coll_usd": round(p_fill.coll, 2) if p_fill else None,
-            "fill_exp_edge_usd": round(p_fill.exp_edge, 3) if p_fill else None,
+            "fair_p": p_fill.fair_p if p_fill else None,
+            "quote_p": p_fill.quote_p if p_fill else None,
+            "winner_curse_gap": p_fill.winner_curse_gap if p_fill else None,
+            "fill_latency_ms": p_fill.fill_latency_ms if p_fill else None,
+            "fill_shares": p_fill.shares if p_fill else None,
+            "fill_coll_usd": p_fill.coll if p_fill else None,
+            "fill_exp_edge_usd": p_fill.exp_edge if p_fill else None,
             "shadow_fills_json": json.dumps(sh_fills, separators=(",", ":")),
             "leg_books_at_trade_json": json.dumps(trade_leg_snaps, separators=(",", ":")),
         }
         sink.write("paper_executions", rec, ts_ns=now_ns)
+        if p_fill is not None or sh_positions:
+            for tracker in all_trackers:
+                tracker.settle_resolved_legs(leg_resolutions, now_ns=now_ns)
 
         if p_fill is not None:
             recent_fills.appendleft(
@@ -857,7 +937,7 @@ async def run_paper_desk(
             "clob_shards": clob_listener.active_shard_count,
             "clob_subs": clob_listener.subscribed_token_count,
             "clob_books": clob_listener.tracked_book_count,
-            "clob_stale": clob_listener.count_stale_legs(now_ns),
+            "clob_stale": clob_listener.count_stale_legs(now_ns, stale_ms=15_000.0),
             "clob_frames": clob_listener.frames_received,
             "clob_reconnects": clob_listener.reconnects,
             "catalog_legs": len(catalog),
@@ -884,13 +964,14 @@ async def run_paper_desk(
         elif c["executed"] == 0:
             headline = (
                 f"Live & healthy ({c['quoted']:,} quotes / {ps['quote_rate_pct']:.1f}% quote rate, "
-                f"eval p50 {inf['eval_p50_ms']:.2f}ms). Waiting for first real market clearing fill (50ms guard)."
+                f"eval p50 {inf['eval_p50_ms']:.2f}ms). Waiting for first real market price-match fill."
             )
         else:
             headline = (
                 f"Active M7 desk: {c['quoted']:,} quotes, {c['executed']:,} fills "
-                f"(Exp ${ps['exp_pnl_all_usd']:+,.2f} | Realized ${ps['realized_pnl_usd']:+,.2f} | "
-                f"Locked ${ps['exec_locked_usd']:,.0f} / $25k)."
+                f"({ps['total_volume_shares']:,.0f} sh / ${ps['total_volume_notional_usd']:,.0f} notional | "
+                f"EV {ps['ev_per_share_all_cents']:+.2f}c/sh | Realized ${ps['realized_pnl_usd']:+,.2f} | "
+                f"ROI {ps['roi_realized_bankroll_pct']:+.2f}% | Sharpe {ps['sharpe_per_fill']:+.2f}/fill)."
             )
         sens = [s.summary_dict() for s in [shadow_naive, shadow_lo, primary, shadow_hi]]
         return {
@@ -1013,7 +1094,7 @@ async def run_paper_desk(
 
     async def periodic_catalog_and_settlement_loop() -> None:
         last_cat = time.monotonic()
-        last_settle = time.monotonic()
+        last_settle = time.monotonic() - (cfg.feeds.settlement_poll_interval_s if restored_combos else 0)
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=10.0)
@@ -1030,7 +1111,7 @@ async def run_paper_desk(
             if now_m - last_settle >= cfg.feeds.settlement_poll_interval_s:
                 last_settle = now_m
                 try:
-                    await catalog_client.poll_settlements()
+                    await catalog_client.poll_settlements(open_combos=_open_combos(all_trackers))
                 except Exception as exc:
                     log.warning("Settlement poll failed: %s", exc)
 
@@ -1163,14 +1244,29 @@ async def run_paper_desk(
                 prev_clob_rec = clob_listener.reconnects
 
             # Refresh MTM marks & record exposure time-series point
-            if primary.open_fills:
-                open_books = {
-                    lid: clob_listener.get_leg_book(lid)
-                    for f in primary.open_fills
-                    for lid in f.leg_ids
-                }
-                for trk in all_trackers:
-                    trk.update_open_marks(open_books)
+            # A late trade or a catalog eviction can miss the one-time combo callback.
+            for trk in all_trackers:
+                trk.settle_resolved_legs(leg_resolutions, now_ns=now_ns)
+            open_ids = {
+                lid
+                for ids in _open_combos(all_trackers).values()
+                for lid in ids
+                if lid not in leg_resolutions
+            }
+            open_metas = {lid: m for lid in open_ids if (m := catalog.get_leg(lid)) is not None}
+            clob_listener.request_subscribe_position_ids(list(open_metas))
+            open_books = _build_leg_books_for_matches(list(open_metas.values()))
+            for lid in open_ids - open_metas.keys():
+                open_books[lid] = clob_listener.get_leg_book(lid)
+            for trk in all_trackers:
+                trk.update_open_marks(
+                    open_books,
+                    leg_resolutions=leg_resolutions,
+                    leg_metas=open_metas,
+                    calibrator=mark_calibrator,
+                    match_legs_provider=catalog.get_legs_for_match,
+                    now_ns=now_ns,
+                )
             primary.record_snapshot(now_ns)
 
             # Persist live state snapshot atomically for CLI `scripts/desk_status.py`
@@ -1287,6 +1383,11 @@ def main() -> None:
     parser.add_argument("--config", default="config/default.toml", help="TOML config path.")
     parser.add_argument("--env", default=".env", help="Path to .env credentials file.")
     parser.add_argument("--data-dir", default="data/paper_live", help="Isolated paper desk data directory.")
+    parser.add_argument(
+        "--settlement-dir",
+        type=Path,
+        help="On restore, reconcile held positions against normalized listener settlements (read-only Parquet directory).",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Web Desk UI bind host.")
     parser.add_argument("--port", type=int, default=8787, help="Web Desk UI bind port.")
     parser.add_argument(
@@ -1340,6 +1441,7 @@ def main() -> None:
             cfg,
             env_path=args.env,
             data_dir=args.data_dir,
+            settlement_dir=args.settlement_dir,
             host=args.host,
             port=args.port,
             duration_s=args.duration_seconds,

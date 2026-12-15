@@ -62,22 +62,33 @@ def main() -> None:
     print("-" * 78)
     print(
         f" FUNNEL      : Received {c.get('received', 0):,} (bot drop {inf.get('bot_dropped', 0):,}) | "
-        f"Quoted {c.get('quoted', 0):,} ({p.get('quote_rate_pct', 0):.1f}%) | "
-        f"Filled {c.get('executed', 0):,} ({p.get('exec_rate_of_quoted_pct', 0):.1f}%)"
+        f"Quoted {c.get('quoted', 0):,} ({p.get('quote_rate_pct', 0):.2f}%) | "
+        f"Filled {c.get('executed', 0):,} ({p.get('exec_rate_of_quoted_pct', 0):.4f}%)"
+    )
+    print(
+        f" VOLUME      : {p.get('total_volume_shares', 0):,.1f} shares | "
+        f"${p.get('total_volume_notional_usd', 0):,.2f} notional | "
+        f"${p.get('total_collateral_usd', 0):,.2f} maker coll"
     )
     print(
         f" P&L ($50k)  : Realized ${p.get('realized_pnl_usd', 0):+,.2f} | "
-        f"Expected ${p.get('exp_pnl_all_usd', 0):+,.2f} | "
+        f"Expected ${p.get('exp_pnl_all_usd', 0):+,.2f} ({p.get('ev_per_share_all_cents', 0):+.2f}c/sh) | "
         f"MTM ${p.get('unrealized_mtm_usd', 0):+,.2f}"
+    )
+    print(
+        f" ROI/SHARPE  : ROI {p.get('roi_realized_bankroll_pct', 0):+.2f}% real / "
+        f"{p.get('roi_total_mtm_bankroll_pct', 0):+.2f}% MTM / "
+        f"{p.get('roi_expected_all_bankroll_pct', 0):+.2f}% exp | "
+        f"Sharpe {p.get('sharpe_per_fill', 0):+.3f}/fill ({p.get('sharpe_run', 0):+.2f} run)"
     )
     print(
         f" SWINGS      : Max Downswing ${p.get('max_downswing_usd', 0):+,.2f} ({p.get('max_downswing_pct', 0):+.2f}%) | "
         f"Max Upswing ${p.get('max_upswing_usd', 0):+,.2f}"
     )
-    eff_lock = p.get("eff_locked_usd", p.get("exec_locked_usd", 0) + 0.15 * p.get("pend_locked_usd", 0))
+    reserved = p.get("reserved_usd", p.get("exec_locked_usd", 0) + p.get("pend_locked_usd", 0))
     print(
-        f" RISK / INV  : Exec Locked ${p.get('exec_locked_usd', 0):,.0f} | Eff Risk ${eff_lock:,.0f} / $25,000 "
-        f"(raw pend ${p.get('pend_locked_usd', 0):,.0f}) | Peak Match ${p.get('peak_match_exp_usd', 0):,.0f} / $3,000"
+        f" RISK / INV  : Exec Locked ${p.get('exec_locked_usd', 0):,.0f} | Reserved ${reserved:,.0f} / $50,000 "
+        f"(raw pend ${p.get('pend_locked_usd', 0):,.0f}) | Peak Exec Match ${p.get('peak_match_exp_usd', 0):,.0f} / $3,000"
     )
     print("-" * 78)
     print(" CORRELATION SENSITIVITY (LIVE SHADOW TRACKERS):")

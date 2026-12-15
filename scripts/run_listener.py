@@ -158,7 +158,7 @@ async def run_listener(
         writer_tag=f"lst_{os.getpid()}",
     )
     sink = AsyncSpoolSink(spool)
-    catalog = MarketCatalog(max_legs=25_000)
+    catalog = MarketCatalog(max_legs=250_000)
 
     def on_leg_metadata(meta: LegMeta, recv_ts_ns: int) -> None:
         sink.enqueue(
