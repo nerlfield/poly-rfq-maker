@@ -119,6 +119,9 @@ class PaperExecutor:
             now_ns=ts_ns,
             risk_provider=self.risk,
         )
+        if now_ns is None:
+            ts_ns = time.time_ns()
+        decision = decision.check_submission(rfq, ts_ns, self.cfg.execution.min_deadline_slack_ms)
         expl_obj: dict[str, Any] = {"text": decision.explanation}
         if decision.breakdown is not None:
             expl_obj["breakdown"] = {
@@ -255,6 +258,10 @@ class PaperExecutor:
             )
             return "CANCELED"
 
+        guard_ms = self.cfg.execution.min_deadline_slack_ms
+        ready_ns = time.time_ns() if now_ns is None else now_ns
+        if not rfq.can_submit(ready_ns, int(guard_ms * 1_000_000)):
+            return None
         if abs(fresh.quoted_price_e6 - prev_dec.quoted_price_e6) >= 2_000:
             # Release old reservation, re-evaluate WITH full RiskManager so caps & cash headroom
             # are strictly enforced, and re-reserve the revised quote atomically.
@@ -266,6 +273,11 @@ class PaperExecutor:
                 now_ns=ts_ns,
                 risk_provider=self.risk,
             )
+            ready_ns = time.time_ns() if now_ns is None else now_ns
+            if not rfq.can_submit(ready_ns, int(guard_ms * 1_000_000)):
+                if old_pq is not None:
+                    self.portfolio.reserve_pending(old_pq)
+                return None
             if not revised.accepted:
                 self._active_by_rfq.pop(rfq_id, None)
                 self._emit_lifecycle(
@@ -327,11 +339,18 @@ class PaperExecutor:
         now_ns: int | None = None,
     ) -> Fill | None:
         """Match an active paper quote against a confirmed venue `RFQ_TRADE` broadcast."""
-        entry = self._active_by_rfq.pop(trade.rfq_id, None)
+        ts_ns = trade.recv_ts_ns if now_ns is None else now_ns
+        self.expire_quotes(ts_ns)
+        entry = self._active_by_rfq.get(trade.rfq_id)
         if entry is None:
             return None
         quote_id, rfq, legs_meta, decision, rev = entry
-        ts_ns = trade.recv_ts_ns if now_ns is None else now_ns
+        pending = self.portfolio.pending.get(quote_id)
+        if pending is None or trade.recv_ts_ns > ts_ns or not trade.matches_quote(
+            rfq.rfq_id, rfq.condition_id, rfq.direction, rfq.leg_position_ids, pending.created_ts_ns
+        ):
+            return None
+        self._active_by_rfq.pop(trade.rfq_id)
 
         won = (
             decision.quoted_price_e6 <= trade.blended_price_e6

@@ -33,7 +33,7 @@ from poly_rfq.config import AppConfig
 from poly_rfq.execution.rate_limit import LastLookMonitor
 from poly_rfq.fixed_point import e6_to_float
 from poly_rfq.pricing.correlation import CorrelationEstimator
-from poly_rfq.pricing.leg_fair import estimate_leg_fair
+from poly_rfq.pricing.leg_fair import bounded_book_mid, estimate_leg_fair
 from poly_rfq.pricing.quoter import QuoteEngine
 from poly_rfq.risk.collateral_return import analyze_cross_combo_netting
 from poly_rfq.risk.limits import RiskManager
@@ -215,6 +215,9 @@ def load_replay_dataset(
                     exchange_ts_ms=int(r.get("exchange_ts_ms") or 0),
                     recv_ts_ns=int(r.get("recv_ts_ns") or 0),
                     conn_id=str(r.get("conn_id") or ""),
+                    observed_ts_ns=int(r.get("write_ts_ns") or 0)
+                    if r.get("trigger") in {"rfq_arrival", "rfq_trade", "market_resolved", "settlement_poll"}
+                    else 0,
                 )
             )
     leg_snapshots.sort(key=lambda b: b.recv_ts_ns)
@@ -342,6 +345,7 @@ def load_replay_dataset(
     legs_files = sorted(legs_root.rglob("*.parquet")) if legs_root.exists() else []
     rfq_legs_map: dict[str, list[tuple[int, LegMeta]]] = {}
     if legs_files and seen_rfqs:
+        received = {req.rfq_id: req.recv_ts_ns for req in rfq_requests}
         legs_schema = TABLE_SCHEMAS["rfq_legs"]
         rfq_id_arr = pa.array(list(seen_rfqs), type=pa.string())
         for fpath in legs_files:
@@ -355,6 +359,8 @@ def load_replay_dataset(
                 continue
             for r in filtered.to_pylist():
                 rid = str(r["rfq_id"])
+                if int(r.get("recv_ts_ns") or 0) > received[rid]:
+                    continue
                 pid = str(r["leg_position_id"])
                 tags = tuple(str(x) for x in _safe_json_loads(r.get("tags_json"), []))
                 lm = LegMeta(
@@ -381,14 +387,17 @@ def load_replay_dataset(
         pairs.sort(key=lambda kv: kv[0])
         final_legs_map[rid] = [lm for _, lm in pairs]
 
-    # 6. Settlements (deduplicated by condition_id, sorted by resolved_at_ms)
+    # 6. Use the first observable resolution. A later duplicate cannot delay settlement.
     st_tbl = load_parquet_table(d, "settlements")
     settlement_by_cond: dict[str, Settlement] = {}
     if st_tbl.num_rows > 0:
         st_rows = st_tbl.to_pylist()
-        st_rows.sort(key=lambda r: int(r.get("resolved_at_ms") or r.get("recv_ts_ns") or 0))
+        st_rows.sort(key=lambda r: max(int(r.get("resolved_at_ms") or 0) * 1_000_000,
+                                       int(r.get("recv_ts_ns") or 0)))
         for r in st_rows:
             cid = str(r["condition_id"])
+            if cid in settlement_by_cond:
+                continue
             mode_s = str(r.get("settlement_mode") or "BINARY")
             mode = mode_s if mode_s in ("BINARY", "PARTIAL_50_50", "LFMP") else "BINARY"
             resolved_ms = int(r.get("resolved_at_ms") or 0)
@@ -429,9 +438,9 @@ def resolve_causal_legs_meta(
     """Resolve strictly causal `LegMeta` for an RFQ using metadata known `<= req.recv_ts_ns`."""
     stored = rfq_legs_map.get(req.rfq_id)
     out: list[LegMeta] = []
-    for idx, pid in enumerate(req.leg_position_ids):
+    for pid in req.leg_position_ids:
         cat_m = causal_leg_metadata.get(pid)
-        leg_m = stored[idx] if (stored and idx < len(stored)) else None
+        leg_m = next((m for m in stored if m.leg_position_id == pid), None) if stored else None
         if leg_m is not None and leg_m.category != "unknown" and leg_m.event_id:
             if cat_m is not None:
                 out.append(
@@ -530,7 +539,7 @@ class ReplayEngine:
         seq = 0
 
         for st in dataset.settlements:
-            ts = st.recv_ts_ns if st.recv_ts_ns > 0 else st.resolved_at_ms * 1_000_000
+            ts = max(st.recv_ts_ns, st.resolved_at_ms * 1_000_000)
             heapq.heappush(events, (ts, PRIO_SETTLEMENT, seq, st))
             seq += 1
 
@@ -541,20 +550,17 @@ class ReplayEngine:
         for snap in dataset.leg_snapshots:
             # Delay CLOB book delivery by regional one-way propagation lag so unpropagated
             # updates occurring within `book_propagation_delay_ms` before an RFQ are genuinely unseen!
-            heapq.heappush(events, (snap.recv_ts_ns + book_prop_ns, PRIO_LEG_BOOK, seq, snap))
+            available_ns = max(snap.recv_ts_ns + book_prop_ns, snap.observed_ts_ns)
+            heapq.heappush(events, (available_ns, PRIO_LEG_BOOK, seq, snap))
             seq += 1
 
-        rfq_recv_by_id: dict[str, int] = {}
         for req in dataset.rfq_requests:
-            rfq_recv_by_id[req.rfq_id] = req.recv_ts_ns
             heapq.heappush(events, (req.recv_ts_ns, PRIO_RFQ_REQUEST, seq, req))
             seq += 1
 
         # Schedule venue RFQ_TRADE broadcasts causally at their own execution/receipt timestamp
         for tr in dataset.rfq_trades_map.values():
-            raw_tr_ts = tr.executed_at_ms * 1_000_000 if tr.executed_at_ms > 0 else tr.recv_ts_ns
-            req_ts = rfq_recv_by_id.get(tr.rfq_id, 0)
-            tr_ts = max(req_ts + 500_000_000, raw_tr_ts) if req_ts > 0 else raw_tr_ts
+            tr_ts = max(tr.recv_ts_ns, tr.executed_at_ms * 1_000_000)
             heapq.heappush(events, (tr_ts, PRIO_FILL_RESOLUTION, seq, ("TRADE", tr)))
             seq += 1
 
@@ -580,15 +586,7 @@ class ReplayEngine:
                     if b is None:
                         valid = False
                         break
-                    p_mid = (
-                        b.vwap_mid_100
-                        or b.microprice
-                        or (
-                            0.5 * (b.best_bid + b.best_ask)
-                            if (b.best_bid is not None and b.best_ask is not None)
-                            else None
-                        )
-                    )
+                    p_mid = bounded_book_mid(b)
                     if p_mid is None or not math.isfinite(p_mid):
                         valid = False
                         break
@@ -705,18 +703,14 @@ class ReplayEngine:
 
             elif prio == PRIO_LEG_BOOK:
                 book: LegBook = payload
+                previous = current_books.get(book.leg_position_id)
+                if previous is not None and previous.recv_ts_ns >= book.recv_ts_ns:
+                    continue
                 current_books[book.leg_position_id] = book
-                p_est = book.vwap_mid_100 or book.microprice
-                if (
-                    p_est is None
-                    and book.best_bid is not None
-                    and book.best_ask is not None
-                    and book.best_ask > book.best_bid
-                ):
-                    p_est = 0.5 * (book.best_bid + book.best_ask)
+                p_est = bounded_book_mid(book)
                 if p_est is not None and math.isfinite(p_est) and 0.0 < p_est < 1.0:
                     current_leg_probs[book.leg_position_id] = p_est
-                    corr.update_leg_price(book.leg_position_id, p_est, ts_ns)
+                    corr.update_leg_price(book.leg_position_id, p_est, book.recv_ts_ns)
 
             elif prio == PRIO_RFQ_REQUEST:
                 req: RFQRequest = payload
@@ -773,11 +767,12 @@ class ReplayEngine:
                 made_deadline, _ = check_deadline_slack_ms(
                     req,
                     self.cfg.backtest.eval_latency_ms,
-                    min_slack_ms=0.0,
+                    min_slack_ms=self.cfg.execution.min_deadline_slack_ms,
                     network_rtt_ms=self.cfg.backtest.network_rtt_ms,
                     jitter_ms=jitter_ms,
                 )
                 if not made_deadline:
+                    rec.decision = decision.deadline_rejection(ts_ns + int(eff_response_ms * 1e6))
                     rec.outcome = "MISSED_DEADLINE"
                     continue
 

@@ -10,12 +10,21 @@ import numpy as np
 from scipy.special import ndtri
 
 from poly_rfq.config import RiskConfig
-from poly_rfq.fixed_point import e6_to_float
+from poly_rfq.fixed_point import SCALE, ceil_div, e6_to_float
 from poly_rfq.pricing.correlation import CorrelationEstimator, ensure_psd_correlation
 from poly_rfq.pricing.physics import extract_match_key
 from poly_rfq.pricing.quoter import RiskQuoteGuidance
 from poly_rfq.risk.portfolio import Portfolio
-from poly_rfq.types import FundingSource, LegMeta, Position, RFQRequest
+from poly_rfq.types import LegMeta, PendingQuote, Position, RFQRequest
+
+
+def _pending_commitment(pq: PendingQuote) -> float:
+    """At least the full signed order amount, even under a discounted cash reservation."""
+    if pq.funding_source == "inventory":
+        return 0.0
+    unit_cost = SCALE - pq.price_e6 if pq.direction == "BUY" else pq.price_e6
+    cost = e6_to_float(ceil_div(unit_cost * pq.size_e6, SCALE))
+    return max(cost, pq.reserved_collateral_usd)
 
 
 @dataclass(slots=True)
@@ -56,14 +65,14 @@ class RiskManager:
         *,
         include_pending: bool = True,
     ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
-        """Compute signed & worst-case exposures across combo, leg, and event dimensions.
+        """Compute signed leg deltas for skew and gross collateral for hard limits.
 
-        Returns `(combo_max_loss, leg_signed_delta, leg_worst_loss, event_worst_loss)`.
+        One leg can decide a whole combo. Charge its full cost to each distinct leg
+        and match until the position actually settles, merges or sells from inventory.
         """
         combo_loss: dict[str, float] = {}
         leg_signed: dict[str, float] = {}
         leg_abs_shock: dict[str, float] = {}
-        event_signed: dict[str, float] = {}
         event_abs_shock: dict[str, float] = {}
 
         def _add_exposure(
@@ -77,8 +86,12 @@ class RiskManager:
             combo_loss[cid] = combo_loss.get(cid, 0.0) + max_loss
             k = max(1, len(leg_ids))
             default_sens = 1.0 / math.sqrt(k)
+            seen_legs: set[str] = set()
             seen_events: set[str] = set()
             for idx, pid in enumerate(leg_ids):
+                if pid in seen_legs:
+                    continue
+                seen_legs.add(pid)
                 s = (
                     float(sensitivities[idx])
                     if (sensitivities and idx < len(sensitivities))
@@ -86,24 +99,15 @@ class RiskManager:
                 )
                 delta_usd = net_yes * max(0.15, s)
                 leg_signed[pid] = leg_signed.get(pid, 0.0) + delta_usd
-                # Binary shock on leg i: if net_yes < 0 (maker short YES), leg hitting 1 can trigger max_loss
-                leg_abs_shock[pid] = leg_abs_shock.get(pid, 0.0) + max_loss * max(
-                    0.25, min(1.0, s * 1.25)
-                )
-                if idx < len(legs) and (legs[idx].event_id or legs[idx].slug or legs[idx].title):
-                    ev = extract_match_key(legs[idx])
-                    event_signed[ev] = event_signed.get(ev, 0.0) + delta_usd
-                    if ev not in seen_events:
-                        event_abs_shock[ev] = event_abs_shock.get(ev, 0.0) + max_loss
-                        seen_events.add(ev)
+                leg_abs_shock[pid] = leg_abs_shock.get(pid, 0.0) + max_loss
+                ev = extract_match_key(legs[idx]) if idx < len(legs) else f"pid:{pid}"
+                if ev not in seen_events:
+                    event_abs_shock[ev] = event_abs_shock.get(ev, 0.0) + max_loss
+                    seen_events.add(ev)
 
         for cid, pos in self.portfolio.positions.items():
-            # Worst-case binary payoff loss on this combo position
-            loss_if_yes = pos.no_cost_basis_usd - max(0.0, pos.yes_shares - pos.yes_cost_basis_usd)
-            loss_if_no = pos.yes_cost_basis_usd - max(0.0, pos.no_shares - pos.no_cost_basis_usd)
-            max_loss = max(0.0, loss_if_yes, loss_if_no)
             _add_exposure(
-                cid, pos.net_yes_shares, max_loss, pos.legs_meta, pos.leg_position_ids, None
+                cid, pos.net_yes_shares, pos.locked_cost_usd, pos.legs_meta, pos.leg_position_ids, None
             )
 
         if include_pending:
@@ -113,22 +117,13 @@ class RiskManager:
                 _add_exposure(
                     pq.condition_id,
                     signed_yes,
-                    pq.reserved_collateral_usd,
+                    _pending_commitment(pq),
                     pq.legs_meta,
                     pq.leg_position_ids,
                     pq.leg_sensitivities or None,
                 )
 
-        # Combine directional delta magnitude and worst-case shock cleanly
-        leg_exp = {
-            pid: max(abs(leg_signed.get(pid, 0.0)), leg_abs_shock.get(pid, 0.0))
-            for pid in set(leg_signed) | set(leg_abs_shock)
-        }
-        event_exp = {
-            ev: max(abs(event_signed.get(ev, 0.0)), event_abs_shock.get(ev, 0.0))
-            for ev in set(event_signed) | set(event_abs_shock)
-        }
-        return combo_loss, leg_signed, leg_exp, event_exp
+        return combo_loss, leg_signed, leg_abs_shock, event_abs_shock
 
     def compute_portfolio_tail_risk(
         self,
@@ -177,9 +172,9 @@ class RiskManager:
         if hypothetical_position is not None:
             positions.append(hypothetical_position)
 
-        gross_max_loss = sum(
-            max(0.0, pos.no_cost_basis_usd, pos.yes_cost_basis_usd) for pos in positions
-        )
+        gross_max_loss = sum(combo_loss.values())
+        if hypothetical_position is not None:
+            gross_max_loss += hypothetical_position.locked_cost_usd
         top_legs = dict(sorted(leg_exp.items(), key=lambda kv: kv[1], reverse=True)[:5])
         max_leg = max(leg_exp.values(), default=0.0)
         max_evt = max(event_exp.values(), default=0.0)
@@ -282,29 +277,19 @@ class RiskManager:
         # 2. Check if this RFQ can be funded from existing YES/NO inventory (frees cash & reduces risk!)
         # Only switch to inventory funding if available inventory meets minimum quote size; otherwise
         # quote from collateral instead of causing a false SIZE_BELOW_MINIMUM rejection on dust.
-        funding_source: FundingSource = "collateral"
         avail_inv = (
             self.portfolio.available_inventory_yes(rfq.condition_id)
             if rfq.direction == "BUY"
             else self.portfolio.available_inventory_no(rfq.condition_id)
         )
-        if avail_inv >= max(1.0, min_quote_size_shares):
-            funding_source = "inventory"
-
         combo_loss, leg_signed, leg_exp, event_exp = self._aggregate_exposures(include_pending=True)
         existing_pos = self.portfolio.positions.get(rfq.condition_id)
         existing_net_yes = existing_pos.net_yes_shares if existing_pos is not None else 0.0
-        trade_sign_yes = -1.0 if rfq.direction == "BUY" else 1.0
 
-        # Determine if this trade strictly reduces risk on combo OR on aggregate leg delta
+        # Opposite deltas guide the skew but cannot release collateral on unrelated combos.
         agg_leg_signed = sum(
             leg_signed.get(pid, 0.0) * max(0.15, float(s))
             for pid, s in zip(rfq.leg_position_ids, leg_sensitivities, strict=True)
-        )
-        is_risk_reducing = (
-            funding_source == "inventory"
-            or (existing_net_yes * trade_sign_yes < -1e-6)
-            or (agg_leg_signed * trade_sign_yes < -50.0)
         )
 
         # 3. Compute current utilizations across combo, legs, events, pending, and cash
@@ -316,9 +301,7 @@ class RiskManager:
             ),
             default=0.0,
         )
-        event_ids = {
-            extract_match_key(m) for m in legs_meta if (m.event_id or m.slug or m.title)
-        }
+        event_ids = {extract_match_key(m) for m in legs_meta}
         u_event = max(
             (
                 event_exp.get(ev, 0.0) / max(1.0, cfg.event_cluster_max_exposure_usd)
@@ -327,7 +310,8 @@ class RiskManager:
             default=0.0,
         )
         u_pending_cnt = len(self.portfolio.pending) / max(1, cfg.max_concurrent_pending)
-        u_pending_usd = self.portfolio.pending_locked_usd / max(1.0, cfg.max_pending_locked_usd)
+        pending_usd = sum(_pending_commitment(pq) for pq in self.portfolio.pending.values())
+        u_pending_usd = pending_usd / max(1.0, cfg.max_pending_locked_usd)
 
         dims = [
             ("combo", u_combo),
@@ -346,30 +330,19 @@ class RiskManager:
         signed_pressure = float(np.clip(0.5 * combo_pressure + 0.5 * leg_pressure, -2.0, 2.0))
         inventory_skew = cfg.skew_gamma * signed_pressure
 
-        # 5. Fast path for strictly risk-reducing quotes (allowed even at or above risk caps!)
-        if is_risk_reducing:
-            if funding_source == "inventory":
-                allowed_sh = min(requested_shares, avail_inv)
-                max_collat_red: float | None = None
-            else:
-                # Collateral-funded quote that still reduces leg/event delta must respect free cash
-                collat_per_sh = (
-                    (1.0 - tentative_price) if rfq.direction == "BUY" else tentative_price
-                )
-                free_avail = max(0.0, self.portfolio.free_pusd - cfg.min_free_cash_usd * 0.5)
-                max_collat_red = free_avail
-                allowed_sh = min(requested_shares, free_avail / max(1e-4, collat_per_sh))
+        # 5. Only actual, unreserved inventory in this exact combo can bypass cash limits.
+        if avail_inv >= max(1.0, min_quote_size_shares):
+            allowed_sh = min(requested_shares, avail_inv)
             return RiskQuoteGuidance(
                 allowed=allowed_sh > 0.0,
                 reject_reason="" if allowed_sh > 0.0 else "RISK_LIMIT_BREACH:free_cash",
                 inventory_skew=inventory_skew,
                 inventory_widen=0.0,
                 max_shares=allowed_sh,
-                funding_source=funding_source,
+                funding_source="inventory",
                 max_utilization=max_u,
                 limiting_dimension=limiting_dim,
                 is_risk_reducing=True,
-                max_collateral_allowed_usd=max_collat_red,
             )
 
         # 6. Hard cap checks for risk-increasing quotes
@@ -417,8 +390,7 @@ class RiskManager:
         leg_headroom_usd = min(
             (
                 max(0.0, cfg.single_leg_max_exposure_usd - leg_exp.get(pid, 0.0))
-                / max(0.25, min(1.0, float(s) * 1.25))
-                for pid, s in zip(rfq.leg_position_ids, leg_sensitivities, strict=True)
+                for pid in rfq.leg_position_ids
             ),
             default=combo_headroom_usd,
         )
@@ -429,10 +401,9 @@ class RiskManager:
             ),
             default=combo_headroom_usd,
         )
-        cash_headroom_usd = max(0.0, self.portfolio.free_pusd - cfg.min_free_cash_usd)
-        pending_headroom_usd = max(
-            0.0, cfg.max_pending_locked_usd - self.portfolio.pending_locked_usd
-        )
+        unreserved_usd = max(0.0, pending_usd - self.portfolio.pending_locked_usd)
+        cash_headroom_usd = max(0.0, self.portfolio.free_pusd - unreserved_usd - cfg.min_free_cash_usd)
+        pending_headroom_usd = max(0.0, cfg.max_pending_locked_usd - pending_usd)
 
         max_collat_allowed = min(
             combo_headroom_usd,
@@ -440,7 +411,7 @@ class RiskManager:
             event_headroom_usd,
             cash_headroom_usd,
             pending_headroom_usd,
-        )
+        ) / max(1.0, self.portfolio.pending_reserve_factor)
         max_shares_headroom = max_collat_allowed / collat_per_sh
         allowed_shares = min(requested_shares * size_mult, max_shares_headroom)
         if allowed_shares <= 0.0:
@@ -461,7 +432,7 @@ class RiskManager:
 
         # 9. Correlated portfolio VaR99 gate using actual causal leg probabilities & marginal headroom
         prospective_gross_loss = (
-            self.portfolio.total_locked_collateral_usd + allowed_shares * collat_per_sh
+            self.portfolio.executed_locked_cost_usd + pending_usd + allowed_shares * collat_per_sh
         )
         if prospective_gross_loss > cfg.portfolio_var99_limit_usd:
             hyp = Position(
@@ -521,7 +492,7 @@ class RiskManager:
             inventory_skew=inventory_skew,
             inventory_widen=inv_widen,
             max_shares=allowed_shares,
-            funding_source=funding_source,
+            funding_source="collateral",
             max_utilization=max_u,
             limiting_dimension=limiting_dim,
             is_risk_reducing=False,

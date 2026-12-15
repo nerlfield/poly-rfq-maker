@@ -27,6 +27,7 @@ dev = [
     "ruff>=0.6",
     "nbconvert>=7.16",
     "ipykernel>=6.29",
+    "matplotlib>=3.7",
     "kaleido>=0.2.1,<1.0",
 ]
 

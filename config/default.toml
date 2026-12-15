@@ -23,6 +23,7 @@ clob_ws_subscribe_batch_size = 200
 clob_ws_tokens_per_socket = 1000
 clob_ws_max_sockets = 12
 clob_ws_max_tracked_legs = 12000
+clob_ws_dedup_complements = true
 catalog_refresh_interval_s = 300.0
 settlement_poll_interval_s = 120.0
 snapshot_emit_interval_s = 15.0
@@ -31,10 +32,11 @@ reconnect_max_backoff_s = 30.0
 seen_rfq_cache_max = 50000
 telemetry_interval_s = 15.0
 
-# Anti-bot requester filter: >50 req/min -> exponential ban growing up to 3 days (259200s)
-# Softer 50 rpm cap preserves active UI bettors editing multi-leg slips while blocking bot floods.
+# Anti-bot requester filter: >30 req/min with <0.2% causal trade conversion -> exponential ban up to 3 days (259200s)
+# Blocks 44-45 rpm bot-farm scrapers while preserving active traders who actually execute trades.
 bot_filter_enabled = true
-bot_filter_max_requests_per_min = 50
+bot_filter_max_requests_per_min = 30
+bot_filter_min_trade_conversion = 0.002
 bot_filter_window_s = 60.0
 bot_filter_initial_ban_s = 300.0
 bot_filter_backoff_base = 2.0

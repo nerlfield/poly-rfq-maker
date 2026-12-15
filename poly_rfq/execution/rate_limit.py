@@ -122,12 +122,13 @@ class RequesterBotFilter:
     def __init__(
         self,
         *,
-        max_requests_per_window: int = 50,
+        max_requests_per_window: int = 30,
         window_s: float = 60.0,
         initial_ban_s: float = 300.0,
         backoff_base: float = 2.0,
         max_ban_s: float = 259_200.0,
         max_tracked_requesters: int = 50_000,
+        min_trade_conversion: float = 0.0,
         state_path: str | Path | None = None,
         autosave_interval_s: float = 0.0,
         strike_reset_s: float | None = None,
@@ -139,6 +140,7 @@ class RequesterBotFilter:
         self.backoff_base = max(1.0, float(backoff_base))
         self.max_ban_s = max(self.initial_ban_s, float(max_ban_s))
         self.max_tracked_requesters = max(10, int(max_tracked_requesters))
+        self.min_trade_conversion = max(0.0, float(min_trade_conversion))
         self.state_path = Path(state_path) if state_path is not None else None
         self.autosave_interval_s = max(0.0, float(autosave_interval_s))
         self.strike_reset_s = (
@@ -149,6 +151,8 @@ class RequesterBotFilter:
 
         self._windows: OrderedDict[str, deque[float]] = OrderedDict()
         self._bans: OrderedDict[str, RequesterBanRecord] = OrderedDict()
+        self._total_reqs: OrderedDict[str, int] = OrderedDict()
+        self._total_trades: dict[str, int] = {}
         self._dirty: bool = False
         self._last_save_mono: float = 0.0
         self._last_disk_mtime_ns: int = 0
@@ -183,11 +187,26 @@ class RequesterBotFilter:
         if self._dirty:
             self._maybe_autosave(now_s=now_s)
 
+    def record_trade(self, requester_id: str, now_s: float | None = None) -> None:
+        """Causally record a confirmed RFQ_TRADE for `requester_id`."""
+        if not requester_id:
+            return
+        trades = self._total_trades.get(requester_id, 0) + 1
+        self._total_trades[requester_id] = trades
+        if self.min_trade_conversion > 0.0:
+            reqs = self._total_reqs.get(requester_id, 1)
+            if trades / max(1, reqs) >= self.min_trade_conversion:
+                if requester_id in self._bans:
+                    self._bans.pop(requester_id, None)
+                    self._dirty = True
+                    self._maybe_autosave(now_s=now_s)
+
     def allow(self, requester_id: str, now_s: float | None = None) -> bool:
         """Evaluate an incoming RFQ from `requester_id`.
 
         Returns True if the request is allowed; False if the requester is currently banned or
-        just exceeded `max_requests_per_window` within `window_s` (triggering/escalating a ban).
+        just exceeded `max_requests_per_window` within `window_s` with conversion below
+        `min_trade_conversion` (triggering/escalating an exponential ban).
         """
         if not requester_id:
             return True
@@ -202,6 +221,13 @@ class RequesterBotFilter:
             if self._dirty:
                 self._maybe_autosave(now_s=ts)
             return False
+
+        tot_r = self._total_reqs.get(requester_id, 0) + 1
+        self._total_reqs[requester_id] = tot_r
+        self._total_reqs.move_to_end(requester_id)
+        if len(self._total_reqs) > self.max_tracked_requesters:
+            evicted_id, _ = self._total_reqs.popitem(last=False)
+            self._total_trades.pop(evicted_id, None)
 
         dq = self._windows.get(requester_id)
         if dq is None:
@@ -224,6 +250,14 @@ class RequesterBotFilter:
             if self._dirty:
                 self._maybe_autosave(now_s=ts)
             return True
+
+        # Protect genuine high-activity traders whose causal trade conversion meets min_trade_conversion
+        if self.min_trade_conversion > 0.0:
+            trades = self._total_trades.get(requester_id, 0)
+            if trades / max(1, tot_r) >= self.min_trade_conversion:
+                if self._dirty:
+                    self._maybe_autosave(now_s=ts)
+                return True
 
         # Threshold exceeded (> max_requests_per_window in sliding window): trigger/escalate ban
         if (
@@ -425,12 +459,13 @@ def build_requester_bot_filter(
     state_file = str(getattr(feeds_cfg, "bot_filter_state_file", "requester_bot_bans.json") or "")
     state_path = (Path(data_dir) / state_file) if state_file else None
     return RequesterBotFilter(
-        max_requests_per_window=int(getattr(feeds_cfg, "bot_filter_max_requests_per_min", 50)),
+        max_requests_per_window=int(getattr(feeds_cfg, "bot_filter_max_requests_per_min", 30)),
         window_s=float(getattr(feeds_cfg, "bot_filter_window_s", 60.0)),
         initial_ban_s=float(getattr(feeds_cfg, "bot_filter_initial_ban_s", 300.0)),
         backoff_base=float(getattr(feeds_cfg, "bot_filter_backoff_base", 2.0)),
         max_ban_s=float(getattr(feeds_cfg, "bot_filter_max_ban_s", 259_200.0)),
         max_tracked_requesters=int(getattr(feeds_cfg, "bot_filter_max_tracked_requesters", 50_000)),
+        min_trade_conversion=float(getattr(feeds_cfg, "bot_filter_min_trade_conversion", 0.002)),
         state_path=state_path,
         autosave_interval_s=float(getattr(feeds_cfg, "bot_filter_autosave_interval_s", 2.0)),
     )

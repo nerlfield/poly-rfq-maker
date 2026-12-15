@@ -158,9 +158,20 @@ def test_requester_bot_filter_sliding_window_exp_backoff_cap_and_persistence(
     bf_on = build_requester_bot_filter(fcfg_on, tmp_path)
     assert (
         bf_on is not None
-        and bf_on.max_requests_per_window == 50
+        and bf_on.max_requests_per_window == 30
+        and bf_on.min_trade_conversion == pytest.approx(0.002)
         and bf_on.max_ban_s == pytest.approx(259_200.0)
     )
+
+    # Causal trade conversion protects active traders above 30 rpm while banning 0-trade scrapers
+    bf_conv = RequesterBotFilter(max_requests_per_window=5, window_s=60.0, min_trade_conversion=0.05)
+    for i in range(5):
+        assert bf_conv.allow("real_trader", now_s=t0 + i) is True
+    bf_conv.record_trade("real_trader", now_s=t0 + 5.0)
+    assert bf_conv.allow("real_trader", now_s=t0 + 5.5) is True  # 1/6 = 16.7% >= 5% -> protected
+    for i in range(5):
+        assert bf_conv.allow("zero_trade_bot", now_s=t0 + i) is True
+    assert bf_conv.allow("zero_trade_bot", now_s=t0 + 5.5) is False  # 0/6 < 5% -> banned
 
 
 async def test_rfq_ws_bot_filter_drops_before_raw_and_normalized_logging(tmp_path: Path) -> None:

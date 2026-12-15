@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -31,6 +31,7 @@ _SPORTS_KEYWORDS = (
     "nhl",
     "mlb",
     "ncaa",
+    "cfb",
     "soccer",
     "epl",
     "ucl",
@@ -40,6 +41,7 @@ _SPORTS_KEYWORDS = (
     "tennis",
     "atp",
     "wta",
+    "itf",
     "golf",
     "pga",
     "cs2",
@@ -47,6 +49,7 @@ _SPORTS_KEYWORDS = (
     "dota",
     "lol",
     "valorant",
+    "rocket-league",
     "esports",
     "basketball",
     "football",
@@ -144,9 +147,45 @@ def _parse_iso_ms(val: Any) -> int:
     try:
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
+        elif s.endswith("+00"):
+            s = s + ":00"
         return int(datetime.fromisoformat(s).timestamp() * 1000)
     except ValueError:
         return 0
+
+
+_SEVEN_DAYS_MS = 7 * 86_400_000
+_TENNIS_SHIFT_MIN_MS = int(5.5 * 86_400_000)
+_TENNIS_SHIFT_MAX_MS = int(8.5 * 86_400_000)
+
+
+def _compute_causal_kickoff_ms(
+    market: dict[str, Any], ev0: dict[str, Any], category: str
+) -> int:
+    """Resolve causal match kickoff time for sports legs (Gamma's `endDate` is +6h esports / +7d tennis)."""
+    end_date_ms = _parse_iso_ms(market.get("endDate") or ev0.get("endDate"))
+    if category != "sports":
+        return end_date_ms
+    starts = [
+        ts
+        for ts in (
+            _parse_iso_ms(market.get("gameStartTime")),
+            _parse_iso_ms(market.get("eventStartTime")),
+            _parse_iso_ms(ev0.get("startTime")),
+        )
+        if ts > 0
+    ]
+    if not starts:
+        return end_date_ms
+    raw_start = min(starts)
+    if end_date_ms > 0:
+        diff = end_date_ms - raw_start
+        if _TENNIS_SHIFT_MIN_MS <= diff <= _TENNIS_SHIFT_MAX_MS:
+            # Tennis markets set endDate = scheduled_start + 7d; min avoids post-delay lookahead.
+            return min(raw_start, end_date_ms - _SEVEN_DAYS_MS)
+        if end_date_ms < raw_start:
+            return end_date_ms
+    return raw_start
 
 
 def infer_category(
@@ -297,10 +336,10 @@ class MarketCatalog:
 
     def __init__(
         self,
-        max_legs: int = 30_000,
+        max_legs: int = 250_000,
         max_tracked_combos: int = 4_000,
         max_priority_combos: int = 10_000,
-        max_resolved_legs: int = 30_000,
+        max_resolved_legs: int = 150_000,
     ) -> None:
         self.max_legs = max_legs
         self.max_tracked_combos = max_tracked_combos
@@ -415,6 +454,18 @@ class MarketCatalog:
     def get_positions_for_condition(self, condition_id: str) -> list[str]:
         return list(self._condition_to_positions.get(str(condition_id), ()))
 
+    def get_complement_position_id(self, leg_position_id: str) -> str | None:
+        """Return the opposite outcome token ID for a binary market condition (exact 2-token pair)."""
+        pid = str(leg_position_id)
+        meta = self._legs.get(pid)
+        if meta is None or not meta.leg_condition_id:
+            return None
+        lst = self._condition_to_positions.get(meta.leg_condition_id)
+        if lst is None or len(lst) != 2:
+            return None
+        other = lst[1] if lst[0] == pid else (lst[0] if lst[1] == pid else None)
+        return other if (other and other in self._legs) else None
+
     def get_legs_for_match(self, match_key: str) -> list[LegMeta]:
         pids = self._match_to_positions.get(match_key)
         if not pids:
@@ -463,7 +514,7 @@ def parse_gamma_market_legs(market: dict[str, Any]) -> list[tuple[LegMeta, str]]
         title=title,
         category=category,
     )
-    end_ts_ms = _parse_iso_ms(market.get("endDate") or ev0.get("endDate"))
+    end_ts_ms = _compute_causal_kickoff_ms(market, ev0, category)
     combo_status = str(
         market.get("comboStatus") or ("pending" if market.get("pending") else "enabled")
     )
@@ -578,6 +629,25 @@ def extract_gamma_resolution(market: dict[str, Any]) -> dict[str, float]:
     return resolved
 
 
+def extract_clob_resolution(event: dict[str, Any]) -> dict[str, float]:
+    """Map CLOB asset IDs to exact payouts without guessing an outcome order."""
+    assets_ids = [str(x) for x in _parse_json_list(event.get("assets_ids"))]
+    winning_id = str(event.get("winning_asset_id") or "")
+    # A voided market can have an empty winning_asset_id and a message such
+    # as "Over: 0.5, Under: 0.5". Unequal fractions require Gamma's ID mapping.
+    split = (
+        not winning_id
+        and len(set(assets_ids)) == len(assets_ids) == 2
+        and re.fullmatch(
+            r"[^,]+:\s*0\.50*\s*,\s*[^,]+:\s*0\.50*",
+            str(event.get("winning_outcome") or "").strip(),
+        ) is not None
+    )
+    if not split and (not winning_id or winning_id not in assets_ids):
+        return {}
+    return {asset: 0.5 if split else float(asset == winning_id) for asset in assets_ids}
+
+
 class CatalogClient:
     """Async REST client for Combos Catalog, Gamma keyset discovery, settlement polling, and Data API."""
 
@@ -605,6 +675,19 @@ class CatalogClient:
         self._not_found_until: dict[str, float] = {}
         self._emitted_settlements: OrderedDict[str, None] = OrderedDict()
         self._poll_cursor: int = 0
+        self._open_poll_cursor: int = 0
+
+    def _record_resolution(self, pid: str, outcome: float) -> bool:
+        """Deliver a known leg once, regardless of which feed learned it first."""
+        previous = self.catalog.get_leg_resolution(pid)
+        if previous is not None:
+            if previous != outcome:
+                log.warning("Conflicting settlement for leg %s, retaining original outcome", pid)
+            return False
+        self.catalog.record_leg_resolution(pid, outcome)
+        if self.on_leg_resolved is not None:
+            self.on_leg_resolved(pid, outcome)
+        return True
 
     async def close(self) -> None:
         if not self._external_client:
@@ -694,6 +777,7 @@ class CatalogClient:
 
         resolved: list[tuple[LegMeta, str]] = []
         found_pids: set[str] = set()
+        has_new_outcomes = False
         url = f"{self.config.gamma_rest_url.rstrip('/')}/markets/keyset"
         try:
             # Batch up to 20 unique position_ids per Gamma query
@@ -712,9 +796,8 @@ class CatalogClient:
                         found_pids.add(meta.leg_position_id)
                         if self.on_leg_metadata is not None:
                             self.on_leg_metadata(meta, now_ns)
-                    leg_res = extract_gamma_resolution(m)
-                    for rpid, outcome in leg_res.items():
-                        self.catalog.record_leg_resolution(rpid, outcome)
+                    for rpid, outcome in extract_gamma_resolution(m).items():
+                        has_new_outcomes |= self._record_resolution(rpid, outcome)
             # Suppress repeated Gamma queries for unfound IDs for 10 minutes (bounded cache)
             if len(self._not_found_until) > 20_000:
                 self._not_found_until.clear()
@@ -726,11 +809,20 @@ class CatalogClient:
         finally:
             for pid in to_fetch:
                 self._in_flight_resolve.discard(pid)
+        if has_new_outcomes:
+            self.emit_ready_settlements()
         return resolved
 
-    def emit_ready_settlements(self, *, now_ns: int | None = None) -> list[Settlement]:
+    def emit_ready_settlements(
+        self,
+        *,
+        now_ns: int | None = None,
+        open_combos: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> list[Settlement]:
         """Emit multiplicative Settlements for any tracked combos whose legs have all resolved."""
         tracked = self.catalog.tracked_combos()
+        if open_combos:
+            tracked.update(open_combos)
         emitted: list[Settlement] = []
         ts_ns = time.time_ns() if now_ns is None else now_ns
         ts_ms = ts_ns // 1_000_000
@@ -763,33 +855,42 @@ class CatalogClient:
     def record_clob_market_resolved(
         self, event: dict[str, Any], recv_ts_ns: int
     ) -> list[Settlement]:
-        """Record real-time binary leg outcomes from a CLOB WS `market_resolved` frame."""
-        assets_ids = [str(x) for x in _parse_json_list(event.get("assets_ids"))]
-        winning_id = str(event.get("winning_asset_id") or "")
-        if not assets_ids or not winning_id:
+        """Record binary wins and explicit equal splits from CLOB resolution frames."""
+        outcomes = extract_clob_resolution(event)
+        if not outcomes:
             return []
-        for clob_id in assets_ids:
+        for clob_id, outcome in outcomes.items():
             pid = self.catalog.get_position_id_for_clob(clob_id)
-            outcome = 1.0 if clob_id == winning_id else 0.0
-            self.catalog.record_leg_resolution(pid, outcome)
+            self._record_resolution(pid, outcome)
             if clob_id != pid:
                 self.catalog.record_leg_resolution(clob_id, outcome)
         return self.emit_ready_settlements(now_ns=recv_ts_ns)
 
-    async def poll_settlements(self, *, max_batches: int = 40) -> list[Settlement]:
-        """Check Gamma for resolved legs of tracked combos and emit multiplicative Settlements."""
+    async def poll_settlements(
+        self,
+        *,
+        max_batches: int = 40,
+        open_combos: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> list[Settlement]:
+        """Poll held positions before the rotating sample of market-wide requests."""
         tracked = self.catalog.tracked_combos()
-        if not tracked:
+        if not tracked and not open_combos:
             return []
 
         now_ms = time.time_ns() // 1_000_000
+        held = dict.fromkeys(
+            pid
+            for ids in (open_combos or {}).values()
+            for pid in ids
+            if self.catalog.get_leg_resolution(pid) is None
+        )
         due_pids: list[str] = []
         other_pids: list[str] = []
         for cond_id, leg_ids in tracked.items():
             if cond_id in self._emitted_settlements:
                 continue
             for pid in leg_ids:
-                if self.catalog.get_leg_resolution(pid) is not None:
+                if pid in held or self.catalog.get_leg_resolution(pid) is not None:
                     continue
                 meta = self.catalog.get_leg(pid)
                 # Prioritize legs already past scheduled endDate or with unknown expiry
@@ -800,8 +901,18 @@ class CatalogClient:
 
         unique_due = list(dict.fromkeys(due_pids))
         unique_other = list(dict.fromkeys(other_pids))
-        max_pids = max(20, max_batches * 20)
-        if len(unique_due) >= max_pids:
+        budget = max(0, max_batches * 20)
+        # Traded combos can be evicted from the catalog before the final leg resolves.
+        # Keep the snapshot of open fills separate and rotate if it exceeds one poll.
+        held_pids = list(held)
+        if len(held_pids) > budget:
+            start = self._open_poll_cursor % len(held_pids)
+            held_pids = (held_pids[start:] + held_pids[:start])[:budget]
+            self._open_poll_cursor = (start + budget) % len(held)
+        max_pids = budget - len(held_pids)
+        if not max_pids:
+            unique_pids = []
+        elif len(unique_due) >= max_pids:
             start = self._poll_cursor % len(unique_due)
             rotated = unique_due[start:] + unique_due[:start]
             unique_pids = rotated[:max_pids]
@@ -810,25 +921,25 @@ class CatalogClient:
             rem = max_pids - len(unique_due)
             unique_pids = unique_due + unique_other[:rem]
 
+        unique_pids = held_pids + unique_pids
         url = f"{self.config.gamma_rest_url.rstrip('/')}/markets/keyset"
         for i in range(0, len(unique_pids), 20):
             chunk = unique_pids[i : i + 20]
             try:
-                resp = await self._client.get(url, params=[("position_ids", p) for p in chunk])
+                params = [("closed", "true"), ("limit", "100")]
+                params.extend(("position_ids", p) for p in chunk)
+                resp = await self._client.get(url, params=params)
                 resp.raise_for_status()
                 data = resp.json()
                 markets = data.get("markets", []) if isinstance(data, dict) else []
                 for m in markets:
                     for pid, outcome in extract_gamma_resolution(m).items():
-                        was_new = self.catalog.get_leg_resolution(pid) is None
-                        self.catalog.record_leg_resolution(pid, outcome)
-                        if was_new and self.on_leg_resolved is not None:
-                            self.on_leg_resolved(pid, outcome)
+                        self._record_resolution(pid, outcome)
             except Exception as exc:
                 log.warning("Settlement poll batch failed: %s", exc)
                 await asyncio.sleep(0.2)
 
-        return self.emit_ready_settlements()
+        return self.emit_ready_settlements(open_combos=open_combos)
 
     async def fetch_data_api_positions(
         self,

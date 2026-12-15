@@ -21,6 +21,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -29,6 +30,7 @@ from scipy.special import gammaln, ndtr, ndtri
 from scipy.stats import beta as beta_dist
 from scipy.stats import multivariate_normal
 
+from poly_rfq.pricing.leg_fair import bounded_book_mid
 from poly_rfq.types import LegBook, LegMeta
 
 # 12-point Gauss-Legendre quadrature for fast exact 2D Gaussian copula CDF
@@ -103,8 +105,12 @@ def parse_sport_from_meta(meta: LegMeta) -> str:
             "counter-strike",
             "cs2",
             "dota 2",
+            "dota2",
             "league of legends",
+            "lol-",
             "valorant",
+            "rocket league",
+            "rl-",
             "esports",
             "map 1",
             "map 2",
@@ -251,7 +257,7 @@ def fuzzy_same_team(t1: str, t2: str) -> bool:
     return bool(w1 & w2)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ParsedLeg:
     leg_position_id: str
     leg_condition_id: str
@@ -272,9 +278,41 @@ class ParsedLeg:
     category: str
 
 
-def parse_leg_meta(meta: LegMeta) -> ParsedLeg:
+@lru_cache(maxsize=65536)
+def _parse_leg_meta_cached(
+    leg_position_id: str,
+    leg_condition_id: str,
+    outcome_side: str,
+    event_id: str,
+    neg_risk_market_id: str,
+    category: str,
+    subtype: str,
+    entity: str,
+    direction_sign: int,
+    line_value: float | None,
+    slug: str,
+    title: str,
+    tags: tuple[str, ...],
+    is_live: bool,
+) -> ParsedLeg:
+    meta = LegMeta(
+        leg_position_id=leg_position_id,
+        leg_condition_id=leg_condition_id,
+        outcome_side=outcome_side,
+        event_id=event_id,
+        neg_risk_market_id=neg_risk_market_id,
+        category=category,
+        subtype=subtype,
+        entity=entity,
+        direction_sign=direction_sign,
+        line_value=line_value,
+        slug=slug,
+        title=title,
+        tags=tags,
+        is_live=is_live,
+    )
     clean_st = parse_clean_subtype_from_meta(meta)
-    true_line = parse_clean_line(meta.title, meta.slug)
+    true_line = parse_clean_line(title, slug)
     team = extract_team_name(meta, clean_st)
     is_team_tot = clean_st == "total" and bool(team) and not team.startswith("player:")
     is_fav_spread = (
@@ -282,26 +320,45 @@ def parse_leg_meta(meta: LegMeta) -> ParsedLeg:
         and true_line is not None
         and true_line < 0.0
         and bool(team)
-        and team in (meta.title or "").lower()
+        and team in (title or "").lower()
     )
     return ParsedLeg(
-        leg_position_id=meta.leg_position_id,
-        leg_condition_id=meta.leg_condition_id,
-        event_id=meta.event_id,
-        neg_risk_market_id=meta.neg_risk_market_id,
+        leg_position_id=leg_position_id,
+        leg_condition_id=leg_condition_id,
+        event_id=event_id,
+        neg_risk_market_id=neg_risk_market_id,
         match_key=extract_match_key(meta),
         sport=parse_sport_from_meta(meta),
-        period=parse_period_str(meta.title, meta.slug),
+        period=parse_period_str(title, slug),
         true_line=true_line,
         clean_st=clean_st,
-        sign=parse_outcome_sign(meta.outcome_side),
+        sign=parse_outcome_sign(outcome_side),
         team=team,
         is_team_tot=is_team_tot,
         is_fav_spread=is_fav_spread,
-        is_live=bool(meta.is_live),
-        title=meta.title,
-        outcome_side=meta.outcome_side,
-        category=meta.category,
+        is_live=is_live,
+        title=title,
+        outcome_side=outcome_side,
+        category=category,
+    )
+
+
+def parse_leg_meta(meta: LegMeta) -> ParsedLeg:
+    return _parse_leg_meta_cached(
+        meta.leg_position_id,
+        meta.leg_condition_id,
+        meta.outcome_side,
+        meta.event_id,
+        meta.neg_risk_market_id,
+        meta.category,
+        meta.subtype,
+        meta.entity,
+        int(meta.direction_sign),
+        meta.line_value,
+        meta.slug,
+        meta.title,
+        meta.tags if isinstance(meta.tags, tuple) else tuple(meta.tags),
+        bool(meta.is_live),
     )
 
 
@@ -542,7 +599,7 @@ class Soccer4DCalibrator:
     def __init__(self, bucket_seconds: int = 600, max_entries: int = 1024) -> None:
         self.bucket_ns = max(1, bucket_seconds) * 1_000_000_000
         self.max_entries = max(16, max_entries)
-        self._cache: OrderedDict[tuple[str, int], Soccer4DModel | None] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, int], tuple[int, Soccer4DModel | None]] = OrderedDict()
 
     def get_or_fit(
         self,
@@ -551,13 +608,14 @@ class Soccer4DCalibrator:
         candidate_legs: Sequence[LegMeta],
         leg_books: Mapping[str, LegBook | None],
         *,
-        max_stale_ms: float = 600_000.0,
+        max_stale_ms: float = 15_000.0,
     ) -> Soccer4DModel | None:
         bucket = now_ns // self.bucket_ns if now_ns > 0 else 0
         key = (match_key, bucket)
-        if key in self._cache:
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] <= now_ns:
             self._cache.move_to_end(key)
-            return self._cache[key]
+            return cached[1]
 
         parsed_list: list[ParsedLeg] = []
         prob_list: list[float] = []
@@ -565,14 +623,14 @@ class Soccer4DCalibrator:
             book = leg_books.get(meta.leg_position_id)
             if book is None or book.recv_ts_ns <= 0:
                 continue
-            if now_ns > 0 and (now_ns - book.recv_ts_ns) / 1e6 > max_stale_ms:
+            if now_ns > 0 and (
+                book.observed_ts_ns > now_ns or not 0 <= now_ns - book.recv_ts_ns <= max_stale_ms * 1e6
+            ):
                 continue
-            if book.spread is not None and book.spread > 0.12:
-                continue
-            p = book.vwap_mid_100 or book.microprice
-            if p is None and book.best_bid is not None and book.best_ask is not None:
-                p = 0.5 * (book.best_bid + book.best_ask)
+            p = bounded_book_mid(book)
             if p is None or not (0.01 < p < 0.99):
+                continue
+            if book.best_ask - book.best_bid > 0.12:
                 continue
             pl = parse_leg_meta(meta)
             if pl.sport != "soccer":
@@ -581,7 +639,8 @@ class Soccer4DCalibrator:
             prob_list.append(float(p))
 
         model = fit_soccer_4d_from_quotes(parsed_list, prob_list) if len(parsed_list) >= 2 else None
-        self._cache[key] = model
+        if cached is None:
+            self._cache[key] = (now_ns, model)
         while len(self._cache) > self.max_entries:
             self._cache.popitem(last=False)
         return model
@@ -791,6 +850,21 @@ class ComboPhysicsResult:
     dc_params: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
+@lru_cache(maxsize=8192)
+def _component_cdf(zs: tuple[float, ...], covariance: bytes) -> float:
+    """Memoize the seeded integral only when every input is bit-for-bit the same."""
+    n = len(zs)
+    sc = np.frombuffer(covariance, dtype=np.float64).reshape(n, n)
+    return float(multivariate_normal.cdf(
+        list(zs),
+        mean=np.zeros(n),
+        cov=sc,
+        abseps=1e-4,
+        maxpts=4000 * n,
+        rng=np.random.default_rng(42),
+    ))
+
+
 def _eval_reduced_joint(
     probs: list[float], corr: np.ndarray, lower_pairs: set[tuple[int, int]]
 ) -> float:
@@ -827,12 +901,8 @@ def _eval_reduced_joint(
                 sc = (evec * np.maximum(ev, 1e-3)) @ evec.T
                 d = np.sqrt(np.maximum(np.diag(sc), 1e-12))
                 sc = sc / np.outer(d, d)
-            zs = [float(ndtri(probs[idx])) for idx in comp]
-            cdf_val = float(
-                multivariate_normal.cdf(
-                    zs, mean=np.zeros(len(comp)), cov=sc, rng=np.random.default_rng(42)
-                )
-            )
+            zs = tuple(float(ndtri(probs[idx])) for idx in comp)
+            cdf_val = _component_cdf(zs, sc.astype(np.float64, copy=False).tobytes())
             lo = max(0.0, sum(probs[idx] for idx in comp) - (len(comp) - 1))
             hi = min(probs[idx] for idx in comp)
             total_p *= min(hi, max(lo, cdf_val))
@@ -857,6 +927,7 @@ def price_combo_m7(
     now_ns: int = 0,
     corr_shock: float = 0.0,
     mode: str = "m7",
+    compute_sensitivities: bool = True,
 ) -> ComboPhysicsResult:
     """Price any 2..50-leg combo with M7 4D Physics (or `mode='naive'`)."""
     parsed = tuple(parse_leg_meta(m) for m in legs_meta)
@@ -1003,8 +1074,9 @@ def price_combo_m7(
 
     # 3. Leg sensitivities dP / dp_i via fast central differences on active legs
     dp = 0.005
-    sens_arr = [0.0] * k
-    for ai, orig_i in enumerate(active_idxs):
+    # Desk collateral caps use the full ticket and never consume numerical derivatives.
+    sens_arr = [0.0] * k if compute_sensitivities else []
+    for ai, orig_i in enumerate(active_idxs if compute_sensitivities else ()):
         p0 = ps_act[ai]
         p_hi = min(1.0 - 1e-4, p0 + dp)
         p_lo = max(1e-4, p0 - dp)

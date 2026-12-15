@@ -367,7 +367,7 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="kpi-sub" id="kpiSwingsSub">0.00% / 0.00% of $50k</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Locked Capital ($50k)</div>
+      <div class="kpi-label">Reserved Capital</div>
       <div class="kpi-val" id="kpiLocked">$0</div>
       <div class="kpi-sub" id="kpiLockedSub">Corr $0 · Cash $50,000</div>
     </div>
@@ -455,7 +455,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div id="tab-reports" class="panel">
     <div class="card">
       <h3>
-        <span>Explanatory 30-Minute Reports (All 7 Totalis Metrics)</span>
+        <span>Explanatory 30-Minute Reports</span>
         <div style="display:flex;gap:8px;align-items:center">
           <select id="reportSelect" onchange="renderSelectedReport()"></select>
           <button class="btn primary" onclick="triggerReportNow()">Generate Snapshot Now</button>
@@ -637,15 +637,16 @@ function renderState(st) {
   const kpiPnl = document.getElementById("kpiPnl");
   kpiPnl.textContent = fmtUsd(p.realized_pnl_usd || 0, true);
   kpiPnl.className = "kpi-val " + pnlCls(p.realized_pnl_usd || 0);
-  document.getElementById("kpiPnlSub").textContent = `Exp ${fmtUsd(p.exp_pnl_all_usd||0, true)} · Open MTM ${fmtUsd(p.unrealized_mtm_usd||0, true)}`;
+  document.getElementById("kpiPnlSub").textContent = `Exp ${fmtUsd(p.exp_pnl_all_usd||0, true)} (${Number(p.ev_per_share_all_cents||0).toFixed(2)}c/sh) · ROI ${Number(p.roi_realized_bankroll_pct||0).toFixed(2)}% · Sharpe ${Number(p.sharpe_per_fill||0).toFixed(2)}`;
 
   document.getElementById("kpiSwings").innerHTML = `<span class="neg">${fmtIntUsd(p.max_downswing_usd||0)}</span> / <span class="pos">+${fmtIntUsd(Math.max(0,p.max_upswing_usd||0))}</span>`;
   document.getElementById("kpiSwingsSub").textContent = `${Number(p.max_downswing_pct||0).toFixed(2)}% / +${Number(p.max_upswing_pct||0).toFixed(2)}% of $50k`;
 
   const execLock = p.exec_locked_usd || 0;
-  const effLock = p.eff_locked_usd ?? (execLock + 0.15 * (p.pend_locked_usd || 0));
-  document.getElementById("kpiLocked").textContent = `${fmtIntUsd(execLock)} / $25k`;
-  document.getElementById("kpiLockedSub").textContent = `Eff Risk ${fmtIntUsd(effLock)} · Free ${fmtIntUsd(p.cash_usd||50000)}`;
+  const reserved = p.reserved_usd ?? (execLock + (p.pend_locked_usd || 0));
+  const freeCash = p.free_cash_usd ?? ((p.cash_usd ?? 50000) - (p.pend_locked_usd || 0));
+  document.getElementById("kpiLocked").textContent = `${fmtIntUsd(reserved)} / $25k`;
+  document.getElementById("kpiLockedSub").textContent = `Executed ${fmtIntUsd(execLock)} · Free ${fmtIntUsd(freeCash)}`;
 
   // Headline
   document.getElementById("headlineBanner").textContent = st.headline || "Listening to live Polymarket RFQs.";
@@ -657,8 +658,10 @@ function renderState(st) {
     [
       ["Received (non-bot)", (c.received||0).toLocaleString()],
       ["Bot Spam Dropped", (inf.bot_dropped||0).toLocaleString()],
-      ["Quoted", `${(c.quoted||0).toLocaleString()} (${Number(p.quote_rate_pct||0).toFixed(1)}%)`],
-      ["Executed (50ms guard)", `${(c.executed||0).toLocaleString()} (${Number(p.exec_rate_of_quoted_pct||0).toFixed(1)}% of quoted)`],
+      ["Quoted", `${(c.quoted||0).toLocaleString()} (${Number(p.quote_rate_pct||0).toFixed(2)}%)`],
+      ["Executed (price-match)", `${(c.executed||0).toLocaleString()} (${Number(p.exec_rate_of_quoted_pct||0).toFixed(4)}% of quoted)`],
+      ["Volume (Shares / $ Notional / $ Coll)", `${Number(p.total_volume_shares||0).toLocaleString("en-US",{maximumFractionDigits:1})} sh / ${fmtUsd(p.total_volume_notional_usd||0)} / ${fmtUsd(p.total_collateral_usd||0)}`],
+      ["EV/Share · ROI · Sharpe", `${Number(p.ev_per_share_all_cents||0).toFixed(2)}c/sh · ${Number(p.roi_realized_bankroll_pct||0).toFixed(2)}% · ${Number(p.sharpe_per_fill||0).toFixed(2)}/fill`],
       ["Expired / Outbid", (c.expired||0).toLocaleString()],
       ["Rejected Total", (c.rejected||0).toLocaleString()],
       ...rejRows,
@@ -694,9 +697,9 @@ function renderState(st) {
   // Risk tab
   document.getElementById("riskBars").innerHTML =
     renderBar("Executed Capital Locked", execLock, 25000) +
-    renderBar("Effective Risk (Exec + 15% Indicative Pending)", effLock, 25000) +
-    renderBar("Peak Match Exposure (match_key)", p.peak_match_exp_usd || 0, 3000) +
-    renderBar("Peak Single-Leg Exposure", p.peak_leg_exp_usd || 0, 1500) +
+    renderBar("Reserved (Executed + All Pending)", reserved, 25000) +
+    renderBar("Peak Executed Match Exposure", p.peak_match_exp_usd || 0, 3000) +
+    renderBar("Peak Executed Single-Leg Exposure", p.peak_leg_exp_usd || 0, 1500) +
     renderBar("Same-Game Correlated Locked", p.corr_locked_usd || 0, 15000) +
     `<div class="muted" style="font-size:12px;font-family:var(--mono);margin-top:8px">Raw indicative pending quotes (25s TTL): ${fmtIntUsd(p.pend_locked_usd||0)} · Risk actions: widened=${p.risk_actions?.widened||0} · skewed=${p.risk_actions?.skewed||0} · sized_down=${p.risk_actions?.sized_down||0} · risk_rejected=${p.risk_actions?.risk_rejected||0}</div>`;
 

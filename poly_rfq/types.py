@@ -63,6 +63,8 @@ class LegBook:
     exchange_ts_ms: int = 0
     recv_ts_ns: int = 0
     conn_id: str = ""
+    # On-demand snapshots can first be observed long after the book last changed.
+    observed_ts_ns: int = 0
 
 
 @dataclass(slots=True)
@@ -84,6 +86,13 @@ class RFQRequest:
     session_id: str = ""
     legs_meta: tuple[LegMeta, ...] = ()
 
+    def submission_slack_ns(self, ready_ns: int) -> int:
+        """Time left to reach the venue. An absent or expired deadline gives no window."""
+        return self.submission_deadline_ms * 1_000_000 - max(self.recv_ts_ns, ready_ns)
+
+    def can_submit(self, ready_ns: int, guard_ns: int) -> bool:
+        return self.submission_slack_ns(ready_ns) > max(0, guard_ns)
+
 
 @dataclass(slots=True)
 class RFQTrade:
@@ -99,6 +108,28 @@ class RFQTrade:
     recv_ts_ns: int
     conn_id: str = ""
     session_id: str = ""
+
+    def matches_quote(
+        self,
+        rfq_id: str,
+        condition_id: str,
+        direction: str,
+        leg_ids: tuple[str, ...],
+        earliest_ns: int,
+    ) -> bool:
+        """Require the exact request and a trade that could follow submission."""
+        return (
+            bool(rfq_id)
+            and self.rfq_id == rfq_id
+            and self.condition_id == condition_id
+            and self.direction == direction
+            and self.side == "YES"
+            and sorted(self.leg_position_ids) == sorted(leg_ids)
+            and 0 < self.blended_price_e6 < 1_000_000
+            and self.size_e6 > 0
+            and self.recv_ts_ns >= earliest_ns
+            and (not self.executed_at_ms or self.executed_at_ms >= earliest_ns // 1_000_000)
+        )
 
 
 @dataclass(slots=True)
@@ -141,6 +172,22 @@ class QuoteDecision:
     breakdown: PricingBreakdown | None = None
     explanation: str = ""
     ts_ns: int = 0
+
+    def check_submission(self, request: RFQRequest, ready_ns: int, guard_ms: float) -> QuoteDecision:
+        if not self.accepted or request.can_submit(ready_ns, int(guard_ms * 1_000_000)):
+            return self
+        return self.deadline_rejection(ready_ns)
+
+    def deadline_rejection(self, ready_ns: int) -> QuoteDecision:
+        return QuoteDecision(
+            rfq_id=self.rfq_id,
+            accepted=False,
+            reason="MISSED_DEADLINE",
+            direction=self.direction,
+            fair_price=self.fair_price,
+            explanation="Insufficient time left to submit this quote",
+            ts_ns=ready_ns,
+        )
 
 
 @dataclass(slots=True)

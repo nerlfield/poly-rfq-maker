@@ -38,6 +38,17 @@ def _is_valid_prob(x: float | None) -> bool:
     return x is not None and math.isfinite(x) and 0.0 < x < 1.0
 
 
+def bounded_book_mid(book: LegBook) -> float | None:
+    """Use the $100 VWAP mid for tracking and calibration, bounded by the current touch."""
+    bid, ask = book.best_bid, book.best_ask
+    if bid is None or ask is None or not 0.0 < bid < ask < 1.0:
+        return None
+    for p in (book.vwap_mid_100, book.microprice):
+        if p is not None and _is_valid_prob(p):
+            return min(ask, max(bid, p))
+    return (bid + ask) / 2
+
+
 def estimate_leg_fair(
     book: LegBook | None,
     meta: LegMeta,
@@ -53,11 +64,12 @@ def estimate_leg_fair(
     excessive spread, and category-aware staleness.
     """
     pid = meta.leg_position_id
-    if book is None or book.recv_ts_ns <= 0:
+    future = book is not None and max(book.recv_ts_ns, book.observed_ts_ns) > now_ns
+    if book is None or book.recv_ts_ns <= 0 or future:
         return LegFairEstimate(
             leg_position_id=pid,
             is_valid=False,
-            reject_reason="MISSING_LEG_BOOK",
+            reject_reason="FUTURE_LEG_BOOK" if future else "MISSING_LEG_BOOK",
             fair_prob=0.5,
             binary_prob=0.5,
             spread=1.0,
@@ -67,12 +79,12 @@ def estimate_leg_fair(
             sigma_p=0.5,
         )
 
-    age_ms = max(0.0, (now_ns - book.recv_ts_ns) / 1e6)
-    max_stale_ms = (
-        cfg.max_leg_stale_ms_live_sports
-        if (meta.is_live and meta.category == "sports")
-        else cfg.max_leg_stale_ms_default
+    age_ms = (now_ns - book.recv_ts_ns) / 1e6
+    now_ms = now_ns // 1_000_000
+    is_live_sports = meta.category == "sports" and (
+        meta.is_live or (meta.end_ts_ms > 0 and now_ms >= meta.end_ts_ms)
     )
+    max_stale_ms = cfg.max_leg_stale_ms_live_sports if is_live_sports else cfg.max_leg_stale_ms_default
     if age_ms > max_stale_ms:
         return LegFairEstimate(
             leg_position_id=pid,
@@ -151,7 +163,10 @@ def estimate_leg_fair(
         clob_prob = (1.0 - shrink) * clob_prob + shrink * 0.5
 
     eps = cfg.prob_clip_eps
+    # Walking a thin side can drag the depth midpoint far outside the quoted spread.
+    # Bound the book contribution before independent information or settlement adjustments.
     binary_prob = min(1.0 - eps, max(eps, clob_prob))
+    binary_prob = min(ba, max(bb, binary_prob))
 
     # Leg probability uncertainty from half-spread, staleness, and recent jump
     sigma_p = math.hypot(
@@ -174,7 +189,6 @@ def estimate_leg_fair(
     # Non-binary settlement adjustment for 50-50 push/split risk: E[X] = (1 - p_half)*p + p_half*0.5
     p_half = min(0.5, max(0.0, meta.half_split_prob))
     fair_prob = (1.0 - p_half) * binary_prob + p_half * 0.5
-    fair_prob = min(1.0 - eps, max(eps, fair_prob))
     settle_adj = fair_prob - binary_prob
 
     return LegFairEstimate(

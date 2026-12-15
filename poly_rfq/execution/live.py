@@ -297,13 +297,9 @@ class LiveExecutor:
                 )
                 return decision
 
-            # Strict deadline slack check (< 40 ms remaining -> abort before sending)
-            now_ms = time.time_ns() / 1e6
-            remaining_ms = rfq.submission_deadline_ms - now_ms
-            if (
-                rfq.submission_deadline_ms > 0
-                and remaining_ms < self.cfg.execution.min_deadline_slack_ms
-            ):
+            ready_ns = time.time_ns()
+            checked = decision.check_submission(rfq, ready_ns, self.cfg.execution.min_deadline_slack_ms)
+            if not checked.accepted:
                 self._emit_lifecycle(
                     rfq_id=rfq.rfq_id,
                     quote_id="",
@@ -312,10 +308,10 @@ class LiveExecutor:
                     quoted_price_e6=decision.quoted_price_e6,
                     size_e6=decision.size_e6,
                     expected_edge_bps=decision.expected_edge_bps,
-                    reason=f"DEADLINE_SLACK_LOW:{remaining_ms:.1f}ms",
-                    ts_ns=time.time_ns(),
+                    reason=checked.reason,
+                    ts_ns=ready_ns,
                 )
-                return decision
+                return checked
 
             temp_qid = f"pending:{rfq.rfq_id}"
             pq = PendingQuote(

@@ -17,6 +17,7 @@ from poly_rfq.feeds.catalog import CatalogClient, MarketCatalog
 from poly_rfq.feeds.clob_ws import ClobMarketListener
 from poly_rfq.feeds.rfq_ws import CombosRFQListener
 from poly_rfq.pricing.correlation import CorrelationEstimator
+from poly_rfq.pricing.leg_fair import bounded_book_mid
 from poly_rfq.pricing.quoter import QuoteEngine
 from poly_rfq.risk.limits import RiskManager
 from poly_rfq.risk.portfolio import Portfolio
@@ -66,7 +67,7 @@ async def run_bot(
         pending_reserve_factor=cfg.risk.pending_reserve_factor,
     )
     risk_mgr = RiskManager(cfg.risk, portfolio, corr)
-    catalog = MarketCatalog(max_legs=25_000)
+    catalog = MarketCatalog(max_legs=250_000)
 
     def on_lifecycle(ev: QuoteLifecycleEvent) -> None:
         spool.write(
@@ -111,7 +112,7 @@ async def run_bot(
         )
 
     def on_book_update(book: LegBook) -> None:
-        p = book.vwap_mid_100 or book.microprice
+        p = bounded_book_mid(book)
         if p is not None and 0.0 < p < 1.0:
             corr.update_leg_price(book.leg_position_id, p, book.recv_ts_ns)
 
@@ -202,7 +203,7 @@ async def run_bot(
             with contextlib.suppress(asyncio.QueueFull):
                 resolve_queue.put_nowait(tuple(missing))
         if paper_exec is not None:
-            paper_exec.on_rfq(req, books, legs_meta, now_ns=req.recv_ts_ns)
+            paper_exec.on_rfq(req, books, legs_meta)
         elif live_exec is not None:
             await live_exec.handle_rfq_request(req, books, legs_meta)
 

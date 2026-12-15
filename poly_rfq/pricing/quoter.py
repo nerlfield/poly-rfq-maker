@@ -211,7 +211,7 @@ class QuoteEngine:
                 rng_jump = self.corr.recent_range_abs(
                     pid, now_ns, window_s=pcfg.trailing_jump_window_s
                 )
-                if rng_jump >= pcfg.max_trailing_jump_reject:
+                if rng_jump >= pcfg.max_trailing_jump_reject - 1e-12:
                     return _reject(f"FAST_JUMP_TOXICITY:{rng_jump * 100:.1f}c")
             est = estimate_leg_fair(
                 leg_books.get(pid),

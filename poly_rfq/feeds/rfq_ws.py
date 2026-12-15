@@ -85,7 +85,7 @@ def parse_rfq_request(
     session_id: str,
 ) -> RFQRequest | None:
     rfq_id = str(msg.get("rfq_id") or "")
-    if not rfq_id:
+    if not rfq_id or str(msg.get("side", "YES")).upper() != "YES":
         return None
     req_size = msg.get("requested_size") or {}
     if isinstance(req_size, dict):
@@ -129,7 +129,7 @@ def parse_rfq_trade(
     session_id: str,
 ) -> RFQTrade | None:
     rfq_id = str(msg.get("rfq_id") or "")
-    if not rfq_id:
+    if not rfq_id or str(msg.get("side", "YES")).upper() != "YES":
         return None
     direction = str(msg.get("direction") or "BUY").upper()
     if direction not in ("BUY", "SELL"):
@@ -458,6 +458,8 @@ class CombosRFQListener:
             if trade is not None:
                 if self._seen_trade_rfq_ids.add_if_absent(trade.rfq_id):
                     self.trades_received += 1
+                    if self.bot_filter is not None and trade.requester_id:
+                        self.bot_filter.record_trade(trade.requester_id, now_s=recv_ts_ns / 1e9)
                     if self.on_rfq_trade is not None:
                         res = self.on_rfq_trade(trade)
                         if asyncio.iscoroutine(res):

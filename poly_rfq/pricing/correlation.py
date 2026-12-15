@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections import deque
+from bisect import insort_right
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -665,6 +666,77 @@ def extract_recurrent_template(meta: LegMeta) -> str:
     return f"{meta.category}:{meta.subtype}:{ent}:{side}:{stem}"
 
 
+class _JumpWindow:
+    """Keep suffix extrema of older ticks as they leave the bounded raw tick buffer."""
+
+    __slots__ = ("highs", "lows", "overflow_ns", "ticks")
+
+    def __init__(self) -> None:
+        self.ticks: deque[tuple[int, float]] = deque(maxlen=2048)
+        self.lows: deque[tuple[int, float]] = deque(maxlen=4096)
+        self.highs: deque[tuple[int, float]] = deque(maxlen=4096)
+        self.overflow_ns = 0
+
+    def add(self, ts_ns: int, price: float, horizon_ns: int) -> None:
+        latest = max(ts_ns, self.ticks[-1][0]) if self.ticks else ts_ns
+        cutoff = latest - horizon_ns
+        if ts_ns < cutoff:
+            return
+        tick = (ts_ns, price)
+        for queue in (self.ticks, self.lows, self.highs):
+            while queue and queue[0][0] < cutoff:
+                queue.popleft()
+
+        if len(self.ticks) == self.ticks.maxlen:
+            # Out-of-order ticks older than the raw buffer cannot be folded in safely.
+            if ts_ns < self.ticks[0][0]:
+                self.overflow_ns = max(self.overflow_ns, ts_ns)
+                return
+            old = self.ticks.popleft()
+            # A newer, more extreme price outlives the previous one in every trailing window.
+            for queue, sign in ((self.lows, 1), (self.highs, -1)):
+                while queue and sign * queue[-1][1] >= sign * old[1]:
+                    queue.pop()
+                if len(queue) == queue.maxlen:
+                    self.overflow_ns = max(self.overflow_ns, queue[0][0])
+                queue.append(old)
+        if ts_ns < latest:
+            insort_right(self.ticks, tick, key=lambda x: x[0])
+        else:
+            self.ticks.append(tick)
+
+    def range_abs(self, cutoff_ns: int, now_ns: int) -> float:
+        if self.overflow_ns and cutoff_ns <= self.overflow_ns <= now_ns:
+            # Extreme monotonic bursts can exhaust even the extrema buffers. Fail closed.
+            return 1.0
+        lo = 2.0
+        hi = -1.0
+        for ts, p in self.ticks:
+            if cutoff_ns <= ts <= now_ns:
+                if p < lo:
+                    lo = p
+                if p > hi:
+                    hi = p
+        if self.lows:
+            for ts, p in self.lows:
+                if cutoff_ns <= ts <= now_ns:
+                    if p < lo:
+                        lo = p
+                    if p > hi:
+                        hi = p
+                    break
+        if self.highs:
+            for ts, p in self.highs:
+                if cutoff_ns <= ts <= now_ns:
+                    if p < lo:
+                        lo = p
+                    if p > hi:
+                        hi = p
+                    break
+        # Keep a 57¢ to 53¢ move on the inclusive 4¢ rejection boundary.
+        return round(hi - lo, 12) if hi >= 0.0 else 0.0
+
+
 class CorrelationEstimator:
     """Strictly causal 3-layer correlation estimator with bounded per-leg rolling bar memory."""
 
@@ -679,10 +751,11 @@ class CorrelationEstimator:
         self.pricing_cfg = pricing_cfg
         self._bar_ns = max(1, corr_cfg.bar_interval_s) * 1_000_000_000
         # leg_position_id -> deque of (bar_idx, logit_p, last_ts_ns)
-        self._bars: dict[str, deque[tuple[int, float, int]]] = {}
-        # leg_position_id -> deque of (ts_ns, prob) over trailing ~120s for recent jump tracking
-        self._recent_probs: dict[str, deque[tuple[int, float]]] = {}
-        self._max_legs_tracked = 10_000
+        self._bars: OrderedDict[str, deque[tuple[int, float, int]]] = OrderedDict()
+        self._recent_probs: dict[str, _JumpWindow] = {}
+        self._horizon_ns = int(max(180.0, pricing_cfg.trailing_jump_window_s) * 1e9)
+        # Cover the entire 14k-book desk plus recently unsubscribed legs during churn.
+        self._max_legs_tracked = 20_000
         self.recurrent_tracker = (
             recurrent_tracker
             if recurrent_tracker is not None
@@ -746,12 +819,13 @@ class CorrelationEstimator:
         ring = self._bars.get(pid)
         if ring is None:
             if len(self._bars) >= self._max_legs_tracked:
-                # Evict oldest key in insertion order
-                oldest_key = next(iter(self._bars))
-                self._bars.pop(oldest_key, None)
+                oldest_key, _ = self._bars.popitem(last=False)
                 self._recent_probs.pop(oldest_key, None)
             ring = deque(maxlen=self.cfg.max_bars_per_leg)
             self._bars[pid] = ring
+            self._recent_probs[pid] = _JumpWindow()
+        else:
+            self._bars.move_to_end(pid)
 
         if ring and ring[-1][0] == bar_idx:
             # Update latest observation within current bar
@@ -760,20 +834,13 @@ class CorrelationEstimator:
         elif not ring or bar_idx > ring[-1][0]:
             ring.append((bar_idx, lv, ts_ns))
 
-        rec = self._recent_probs.get(pid)
-        if rec is None:
-            rec = deque(maxlen=512)
-            self._recent_probs[pid] = rec
-        rec.append((ts_ns, p_clip))
-        cutoff_ns = ts_ns - 180_000_000_000
-        while len(rec) > 1 and rec[0][0] < cutoff_ns:
-            rec.popleft()
+        self._recent_probs[pid].add(ts_ns, p_clip, self._horizon_ns)
 
     def latest_leg_probs(self, now_ns: int) -> dict[str, float]:
         """Return latest strictly causal (`ts <= now_ns`) probability for every tracked leg."""
         out: dict[str, float] = {}
         for pid, rec in self._recent_probs.items():
-            for ts, p in reversed(rec):
+            for ts, p in reversed(rec.ticks):
                 if ts <= now_ns:
                     out[pid] = p
                     break
@@ -787,14 +854,16 @@ class CorrelationEstimator:
         return out
 
     def recent_jump_abs(self, leg_position_id: str, now_ns: int, window_s: float = 60.0) -> float:
-        """Absolute leg probability move over the trailing `window_s` seconds (<= now_ns)."""
+        """Endpoint move, using the full range conservatively if a burst displaced the start."""
         rec = self._recent_probs.get(str(leg_position_id))
-        if not rec or len(rec) < 2:
+        if not rec or len(rec.ticks) < 2:
             return 0.0
         cutoff_ns = now_ns - int(window_s * 1_000_000_000)
+        if rec.lows and cutoff_ns <= rec.lows[-1][0] <= now_ns:
+            return rec.range_abs(cutoff_ns, now_ns)
         p_latest = None
         p_earliest = None
-        for ts, p in rec:
+        for ts, p in rec.ticks:
             if ts > now_ns:
                 continue
             if ts >= cutoff_ns:
@@ -808,13 +877,10 @@ class CorrelationEstimator:
     def recent_range_abs(self, leg_position_id: str, now_ns: int, window_s: float = 180.0) -> float:
         """Max minus min leg probability over trailing `window_s` seconds (<= now_ns)."""
         rec = self._recent_probs.get(str(leg_position_id))
-        if not rec or len(rec) < 2:
+        if not rec:
             return 0.0
         cutoff_ns = now_ns - int(window_s * 1_000_000_000)
-        vals = [p for ts, p in rec if cutoff_ns <= ts <= now_ns]
-        if len(vals) < 2:
-            return 0.0
-        return max(vals) - min(vals)
+        return rec.range_abs(cutoff_ns, now_ns)
 
     def _empirical_pair_corr(
         self,

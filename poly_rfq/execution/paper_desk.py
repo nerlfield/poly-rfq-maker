@@ -1,8 +1,8 @@
 """Complete live paper-trading desk infrastructure:
   - HourlyParquetLogger: unbuffered hourly UTC JSONL rotation -> verified Zstd-3 Parquet -> clean JSONL removal
-  - StrategyTracker: $50k paper portfolio + 50ms latency-guarded RFQ_TRADE fill simulator + settlement tracker
+  - StrategyTracker: $50k paper portfolio + causal RFQ_TRADE price-match fill simulator + settlement tracker
     (runs identically for active M7 4D Physics AND shadow counterfactuals: Naive, M7 -0.15, M7 +0.15)
-  - ReportEngine: 30-minute concise, human-friendly Markdown + JSON explanatory reports covering all 7 Totalis metrics
+  - ReportEngine: 30-minute concise, human-friendly Markdown + JSON explanatory reports
 """
 
 from __future__ import annotations
@@ -11,12 +11,14 @@ import contextlib
 import gc
 import json
 import logging
+import math
 import os
 import queue
 import shutil
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +29,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from poly_rfq.config import AppConfig
-from poly_rfq.fixed_point import e6_to_float
+from poly_rfq.fixed_point import (
+    SCALE,
+    ceil_div,
+    e6_to_float,
+    float_to_e6,
+    max_shares_e6_for_request,
+    multiplicative_settlement,
+)
+from poly_rfq.pricing.leg_fair import bounded_book_mid
 from poly_rfq.pricing.physics import (
     ComboPhysicsResult,
     Soccer4DCalibrator,
@@ -633,8 +643,16 @@ class TrackedFill:
         )
 
 
+def _exposure_maps(
+    legs: tuple[str, ...], matches: tuple[str, ...], direction: str, collateral: float
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Every leg can decide the entire payout. Count a repeated match only once."""
+    signed = collateral if direction == "BUY" else -collateral
+    return dict.fromkeys(legs, signed), dict.fromkeys(matches, collateral)
+
+
 class StrategyTracker:
-    """Clean, self-contained $50k paper portfolio + 50ms latency-guarded fill engine.
+    """Clean, self-contained $50k paper portfolio + causal price-match fill engine.
     Instantiated once for active `m7_default` and 3x for shadow counterfactuals (`naive`, `m7_-0.15`, `m7_+0.15`).
     """
 
@@ -646,15 +664,19 @@ class StrategyTracker:
         corr_shock: float = 0.0,
         reject_unmodeled_se: bool = True,
         reject_live_toxicity: bool = True,
-        max_trailing_jump: float = 0.04,
-        latency_guard_ms: float = 50.0,
+        max_trailing_jump: float = 0.0,
+        latency_guard_ms: float = 0.0,
+        enforce_deadline: bool | None = None,
         quote_ttl_s: float = 25.0,
         pending_reserve_weight: float = 0.15,
+        base_edge: float = 0.015,
+        cross_game_base_edge: float | None = 0.0075,
+        same_game_corr_charge: float = 0.012,
         initial_cash: float = 50_000.0,
         max_leg_risk: float = 1_500.0,
         max_match_risk: float = 3_000.0,
-        max_port_locked: float = 25_000.0,
-        max_single_coll: float = 1_500.0,
+        max_port_locked: float = 50_000.0,
+        max_single_coll: float = 500.0,
         is_primary: bool = False,
     ) -> None:
         self.name = name
@@ -663,9 +685,17 @@ class StrategyTracker:
         self.reject_unmodeled_se = reject_unmodeled_se
         self.reject_live_toxicity = reject_live_toxicity
         self.max_trailing_jump = max_trailing_jump
-        self.latency_guard_ns = int(latency_guard_ms * 1_000_000)
+        self.latency_guard_ns = max(0, int(latency_guard_ms * 1_000_000))
+        self.enforce_deadline = (
+            bool(enforce_deadline) if enforce_deadline is not None else (self.latency_guard_ns > 0)
+        )
         self.quote_ttl_ns = int(quote_ttl_s * 1_000_000_000)
         self.pending_reserve_weight = float(pending_reserve_weight)
+        self.base_edge = float(base_edge)
+        self.cross_game_base_edge = (
+            float(cross_game_base_edge) if cross_game_base_edge is not None else float(base_edge)
+        )
+        self.same_game_corr_charge = float(same_game_corr_charge)
         self.initial_cash = initial_cash
         self.max_leg_risk = max_leg_risk
         self.max_match_risk = max_match_risk
@@ -679,16 +709,18 @@ class StrategyTracker:
         self.max_downswing: float = 0.0
         self.max_upswing: float = 0.0
 
-        self.pending: dict[str, TrackedPendingQuote] = {}  # quote_id -> pending
+        self.pending: OrderedDict[str, TrackedPendingQuote] = OrderedDict()
         self.pending_by_rfq: dict[str, str] = {}
-        self.pending_by_cond: dict[tuple[str, str], list[str]] = {}  # (cond_id, dir) -> [quote_ids]
+        self._next_expire_ns: int = 0
         self.open_fills: list[TrackedFill] = []
         self.all_fills: list[TrackedFill] = []
         self.settled_fills: list[TrackedFill] = []
 
-        self.leg_exp: dict[str, float] = {}
+        self.leg_exp: dict[str, float] = {}  # signed for skew only
+        self.leg_gross: dict[str, float] = {}
         self.mk_exp: dict[str, float] = {}
         self.pend_leg: dict[str, float] = {}
+        self.pend_leg_gross: dict[str, float] = {}
         self.pend_mk: dict[str, float] = {}
         self.pend_coll: float = 0.0
 
@@ -735,43 +767,70 @@ class StrategyTracker:
         return {"accepted": False, "reason": reason, "fair_p": 0.0}
 
     def expire_pending(self, now_ns: int) -> list[TrackedPendingQuote]:
+        if not self.pending or (self._next_expire_ns and now_ns < self._next_expire_ns):
+            return []
         expired: list[TrackedPendingQuote] = []
         # Pending dict is insertion-ordered with constant TTL -> oldest quotes are always at the front (O(1) amortized)
-        for qid, pq in list(self.pending.items()):
+        while self.pending:
+            qid = next(iter(self.pending))
+            pq = self.pending[qid]
             if pq.expires_ts_ns > now_ns:
+                self._next_expire_ns = pq.expires_ts_ns
                 break
             self._remove_pending(qid)
             self.counts["expired"] += 1
             expired.append(pq)
+        if not self.pending:
+            self._next_expire_ns = 0
         return expired
+
+    def _change_exposure(self, item: TrackedPendingQuote | TrackedFill, sign: int) -> None:
+        pending = isinstance(item, TrackedPendingQuote)
+        signed = self.pend_leg if pending else self.leg_exp
+        gross = self.pend_leg_gross if pending else self.leg_gross
+        matches = self.pend_mk if pending else self.mk_exp
+
+        def update(amounts: dict[str, float], key: str, delta: float) -> None:
+            value = amounts.get(key, 0.0) + sign * delta
+            if abs(value) < 1e-9:
+                amounts.pop(key, None)
+            else:
+                amounts[key] = value
+
+        for key, amount in item.l_map.items():
+            update(signed, key, amount)
+            update(gross, key, abs(amount))
+        for key, amount in item.m_map.items():
+            update(matches, key, amount)
+
+    def restore_match_key(self, leg_id: str, match_key: str) -> None:
+        """Replace temporary per-token keys once metadata returns for legacy positions."""
+        fallback = f"pid:{leg_id}"
+        if fallback == match_key or fallback not in self.mk_exp:
+            return
+        for fill in self.open_fills:
+            if fallback not in fill.m_map:
+                continue
+            self._change_exposure(fill, -1)
+            fill.match_keys = tuple(match_key if k == fallback else k for k in fill.match_keys)
+            fill.l_map, fill.m_map = _exposure_maps(
+                fill.leg_ids, fill.match_keys, fill.direction, fill.coll
+            )
+            self._change_exposure(fill, 1)
+        self._update_peaks()
 
     def _remove_pending(self, qid: str) -> TrackedPendingQuote | None:
         pq = self.pending.pop(qid, None)
         if pq is None:
             return None
         self.pend_coll = max(0.0, self.pend_coll - pq.coll)
-        for k, v in pq.l_map.items():
-            nv = self.pend_leg.get(k, 0.0) - v
-            if abs(nv) < 1e-9:
-                self.pend_leg.pop(k, None)
-            else:
-                self.pend_leg[k] = nv
-        for k, v in pq.m_map.items():
-            nv = self.pend_mk.get(k, 0.0) - v
-            if abs(nv) < 1e-9:
-                self.pend_mk.pop(k, None)
-            else:
-                self.pend_mk[k] = nv
+        self._change_exposure(pq, -1)
         if self.pending_by_rfq.get(pq.rfq_id) == qid:
             self.pending_by_rfq.pop(pq.rfq_id, None)
-        ckey = (pq.condition_id, pq.direction)
-        qlist = self.pending_by_cond.get(ckey)
-        if qlist is not None:
-            new_q = [x for x in qlist if x != qid]
-            if new_q:
-                self.pending_by_cond[ckey] = new_q
-            else:
-                self.pending_by_cond.pop(ckey, None)
+        if self.pending:
+            self._next_expire_ns = next(iter(self.pending.values())).expires_ts_ns
+        else:
+            self._next_expire_ns = 0
         return pq
 
     def evaluate_rfq(
@@ -787,18 +846,54 @@ class StrategyTracker:
         leg_books: dict[str, LegBook | None],
         now_ns: int,
         precomputed_phys: ComboPhysicsResult | None = None,
+        clock_ns: Callable[[], int] | None = None,
     ) -> dict[str, Any]:
         """Evaluate one RFQ cleanly; updates pending state if quoted and returns full decision dict."""
         self.expire_pending(now_ns)
         self.counts["received"] += 1
 
+        def deadline_miss(ready_ns: int) -> dict[str, Any]:
+            self._record_reject("MISSED_DEADLINE")
+            return {
+                "accepted": False, "reason": "MISSED_DEADLINE", "fair_p": 0.0, "ready_ts_ns": ready_ns
+            }
+
+        if self.enforce_deadline and not rfq.can_submit(now_ns, self.latency_guard_ns):
+            return deadline_miss(now_ns)
+        legs_ids = rfq.leg_position_ids
+        if (
+            not rfq.rfq_id
+            or rfq.rfq_id in self.pending_by_rfq
+            or not legs_ids
+            or len(legs_ids) != len(legs_meta)
+            or rfq.side != "YES"
+        ):
+            self._record_reject("INVALID_OR_DUPLICATE_RFQ")
+            return {"accepted": False, "reason": "INVALID_OR_DUPLICATE_RFQ", "fair_p": 0.0}
+        for idx in range(len(legs_ids)):
+            if legs_ids[idx] != legs_meta[idx].leg_position_id:
+                self._record_reject("INVALID_OR_DUPLICATE_RFQ")
+                return {"accepted": False, "reason": "INVALID_OR_DUPLICATE_RFQ", "fair_p": 0.0}
+
         # 1. Causal in-play / jump-velocity toxicity guard
+        # Gamma's `live` flag lags kickoff, and `endDate` can sit +6h/+7d past start.
+        # Block any explicitly live leg, any sports leg with unknown kickoff (end_ts_ms <= 0),
+        # or any sports leg whose kickoff occurs before our quote TTL expires.
         if self.reject_live_toxicity:
-            if any(m.is_live for m in legs_meta):
+            now_ms = now_ns // 1_000_000
+            ttl_ms = self.quote_ttl_ns // 1_000_000
+            if any(
+                m.is_live
+                or (
+                    m.category == "sports"
+                    and (m.end_ts_ms <= 0 or (now_ms + ttl_ms) >= m.end_ts_ms)
+                )
+                for m in legs_meta
+            ):
                 self._record_reject("LIVE_IN_PLAY_TOXICITY")
                 return {"accepted": False, "reason": "LIVE_IN_PLAY_TOXICITY", "fair_p": 0.0}
             max_j = max(trailing_jumps, default=0.0)
-            if self.max_trailing_jump > 0.0 and max_j >= self.max_trailing_jump:
+            if self.max_trailing_jump > 0.0 and max_j >= self.max_trailing_jump - 1e-12:
                 self._record_reject("FAST_JUMP_TOXICITY")
                 return {
                     "accepted": False,
@@ -813,6 +908,7 @@ class StrategyTracker:
                 phys = replace(
                     precomputed_phys,
                     fair_prob=precomputed_phys.independent_prob,
+                    has_contradiction=False,
                     has_unmodeled_se=False,
                     max_abs_rho=0.0,
                     model_tags=("naive",),
@@ -830,6 +926,7 @@ class StrategyTracker:
                     now_ns=now_ns,
                     corr_shock=self.corr_shock,
                     mode=self.mode,
+                    compute_sensitivities=False,
                 )
         else:
             phys = price_combo_m7(
@@ -841,6 +938,7 @@ class StrategyTracker:
                 now_ns=now_ns,
                 corr_shock=self.corr_shock,
                 mode=self.mode,
+                compute_sensitivities=False,
             )
         if phys.has_contradiction:
             self._record_reject("CONTRADICTORY_LEGS")
@@ -867,64 +965,64 @@ class StrategyTracker:
         sign_dir = 1.0 if rfq.direction == "BUY" else -1.0
         mkeys = tuple(extract_match_key(m) for m in legs_meta)
 
-        same_dir_u = max(
-            (
-                sign_dir * (self.leg_exp.get(lid, 0.0) + pw * self.pend_leg.get(lid, 0.0)) / self.max_leg_risk
-                for lid in rfq.leg_position_ids
-            ),
-            default=0.0,
-        )
+        same_dir_u = 0.0
+        if self.leg_exp or self.pend_leg:
+            inv_leg_risk = 1.0 / self.max_leg_risk
+            for lid in legs_ids:
+                v = sign_dir * (self.leg_exp.get(lid, 0.0) + pw * self.pend_leg.get(lid, 0.0)) * inv_leg_risk
+                if v > same_dir_u:
+                    same_dir_u = v
 
-        adj_base = 0.015
-        adj_liq = 0.25 * float(np.mean(leg_spreads))
-        adj_corr = 0.012 if phys.has_same_game else 0.0
+        adj_base = self.base_edge if phys.has_same_game else self.cross_game_base_edge
+        adj_liq = 0.25 * (sum(leg_spreads) / len(leg_spreads)) if leg_spreads else 0.0
+        adj_corr = self.same_game_corr_charge if phys.has_same_game else 0.0
         adj_widen = 0.025 * max(0.0, util - 0.25)
         adj_skew = 0.030 * max(0.0, same_dir_u)
 
-        if adj_widen > 0.001:
-            self.risk_actions["widened"] += 1
-        if adj_skew > 0.001:
-            self.risk_actions["skewed"] += 1
-
         total_adj = adj_base + adj_liq + adj_corr + adj_widen + adj_skew
         if rfq.direction == "BUY":
-            quote_p = min(0.909, fair_p + total_adj)
-            coll_per_sh = 1.0 - quote_p
+            price_e6 = float_to_e6(min(0.909, fair_p + total_adj), "ceil")
+            unit_cost_e6 = SCALE - price_e6
         else:
-            quote_p = max(0.01, fair_p - total_adj)
-            coll_per_sh = quote_p
+            price_e6 = float_to_e6(max(0.01, fair_p - total_adj), "floor")
+            unit_cost_e6 = price_e6
+        quote_p = e6_to_float(price_e6)
+        edge_per_sh = sign_dir * (quote_p - fair_p)
+        if edge_per_sh <= 0:
+            self._record_reject("NON_POSITIVE_EDGE")
+            return {"accepted": False, "reason": "NON_POSITIVE_EDGE", "fair_p": fair_p, "_phys": phys}
 
-        # Requested shares from wire value
-        req_val = e6_to_float(rfq.requested_value_e6)
-        if rfq.size_unit == "shares":
-            req_shares = max(5.0, req_val)
-        else:
-            req_shares = max(5.0, req_val / max(0.02, quote_p if rfq.direction == "BUY" else (1.0 - quote_p)))
+        # The minimum quote size is a rejection threshold, never a size override.
+        requested_e6 = 0
+        if rfq.requested_value_e6 > 0:
+            requested_e6 = max_shares_e6_for_request(
+                rfq.direction, rfq.size_unit, rfq.requested_value_e6, price_e6
+            )
+        if requested_e6 < 5 * SCALE:
+            self._record_reject("SIZE_BELOW_MINIMUM")
+            return {"accepted": False, "reason": "SIZE_BELOW_MINIMUM", "fair_p": fair_p, "_phys": phys}
 
-        # 4. Size down & hard risk caps across cash / portfolio / leg / match_key
-        free_cash = max(0.0, self.cash - pw * self.pend_coll - 2_000.0)
-        rem_port = max(0.0, self.max_port_locked - tot_l)
+        # 4. Weight browsing flow only for pricing. All outstanding offers can fill.
+        free_cash = self.cash - self.pend_coll
+        rem_port = self.max_port_locked - exec_l - self.pend_coll
         rem_leg = min(
-            max(0.0, self.max_leg_risk - abs(self.leg_exp.get(l, 0.0) + pw * self.pend_leg.get(l, 0.0)))
-            for l in rfq.leg_position_ids
+            self.max_leg_risk - self.leg_gross.get(lid, 0.0) - self.pend_leg_gross.get(lid, 0.0)
+            for lid in rfq.leg_position_ids
         )
         rem_mk = min(
-            max(0.0, self.max_match_risk - abs(self.mk_exp.get(mk, 0.0) + pw * self.pend_mk.get(mk, 0.0)))
-            for mk in set(mkeys)
+            self.max_match_risk - self.mk_exp.get(mk, 0.0) - self.pend_mk.get(mk, 0.0)
+            for mk in mkeys
         )
-        max_coll = min(self.max_single_coll, free_cash, rem_port, rem_leg, rem_mk)
-        max_shares = max_coll / max(1e-4, coll_per_sh)
-
-        if max_shares < 5.0:
+        max_coll = max(0.0, min(self.max_single_coll, free_cash, rem_port, rem_leg, rem_mk))
+        max_size_e6 = float_to_e6(max_coll, "floor") * SCALE // unit_cost_e6
+        if max_size_e6 < 5 * SCALE:
             self.risk_actions["risk_rejected"] += 1
             self._record_reject("RISK_OR_CAPITAL_LIMIT")
-            return {"accepted": False, "reason": "RISK_OR_CAPITAL_LIMIT", "fair_p": round(fair_p, 5), "_phys": phys}
+            return {"accepted": False, "reason": "RISK_OR_CAPITAL_LIMIT", "fair_p": fair_p, "_phys": phys}
 
-        q_shares = min(req_shares, max_shares)
-        if q_shares < req_shares * 0.99:
-            self.risk_actions["sized_down"] += 1
-        q_coll = q_shares * coll_per_sh
-        edge_per_sh = (quote_p - fair_p) if rfq.direction == "BUY" else (fair_p - quote_p)
+        size_e6 = min(requested_e6, max_size_e6)
+        q_shares = e6_to_float(size_e6)
+        q_coll = e6_to_float(ceil_div(size_e6 * unit_cost_e6, SCALE))
         exp_edge = q_shares * edge_per_sh
 
         mtag = "+".join(phys.model_tags)
@@ -936,14 +1034,20 @@ class StrategyTracker:
             f"({q_shares:.0f}sh, edge=${exp_edge:.2f})"
         )
 
-        # 5. Reserve pending exposure
+        # 5. Optional submission deadline check (disabled by default in location-agnostic paper/replay mode).
+        ready_ns = max(now_ns, clock_ns()) if clock_ns is not None else now_ns
+        if self.enforce_deadline and not rfq.can_submit(ready_ns, self.latency_guard_ns):
+            return deadline_miss(ready_ns)
+        if adj_widen > 0.001:
+            self.risk_actions["widened"] += 1
+        if adj_skew > 0.001:
+            self.risk_actions["skewed"] += 1
+        if size_e6 < requested_e6:
+            self.risk_actions["sized_down"] += 1
+
         self._qseq += 1
         qid = f"{self.name}-q-{self._qseq:06d}"
-        k_legs = len(rfq.leg_position_ids)
-        l_map = {lid: sign_dir * q_coll / k_legs for lid in rfq.leg_position_ids}
-        m_map: dict[str, float] = {}
-        for mk in mkeys:
-            m_map[mk] = m_map.get(mk, 0.0) + q_coll / k_legs
+        l_map, m_map = _exposure_maps(rfq.leg_position_ids, mkeys, rfq.direction, q_coll)
 
         pq = TrackedPendingQuote(
             quote_id=qid,
@@ -960,20 +1064,18 @@ class StrategyTracker:
             shares=q_shares,
             coll=q_coll,
             exp_edge=exp_edge,
-            created_ts_ns=now_ns,
-            expires_ts_ns=now_ns + self.quote_ttl_ns,
+            created_ts_ns=ready_ns,
+            expires_ts_ns=ready_ns + self.quote_ttl_ns,
             l_map=l_map,
             m_map=m_map,
             explanation=expl,
         )
         self.pending[qid] = pq
+        if not self._next_expire_ns or pq.expires_ts_ns < self._next_expire_ns:
+            self._next_expire_ns = pq.expires_ts_ns
         self.pending_by_rfq[rfq.rfq_id] = qid
-        self.pending_by_cond.setdefault((rfq.condition_id, rfq.direction), []).append(qid)
         self.pend_coll += q_coll
-        for k, v in l_map.items():
-            self.pend_leg[k] = self.pend_leg.get(k, 0.0) + v
-        for k, v in m_map.items():
-            self.pend_mk[k] = self.pend_mk.get(k, 0.0) + v
+        self._change_exposure(pq, 1)
         self.counts["quoted"] += 1
         self._update_peaks()
 
@@ -993,55 +1095,48 @@ class StrategyTracker:
             "adj_corr": adj_corr,
             "adj_widen": round(adj_widen, 5),
             "adj_skew": round(adj_skew, 5),
-            "quote_p": round(quote_p, 5),
-            "shares": round(q_shares, 3),
-            "coll": round(q_coll, 2),
-            "exp_edge": round(exp_edge, 3),
+            "quote_p": quote_p,
+            "ready_ts_ns": ready_ns,
+            "shares": q_shares,
+            "coll": q_coll,
+            "exp_edge": exp_edge,
             "explanation": expl,
             "_phys": phys,
         }
 
     def on_rfq_trade(self, trade: RFQTrade, *, now_ns: int) -> TrackedFill | None:
-        """Match an incoming real RFQ_TRADE against our active paper quotes (with 50ms latency guard!)."""
+        """Use the confirmed blend as a competition proxy only for its own RFQ."""
         self.expire_pending(now_ns)
-        trade_p = e6_to_float(trade.blended_price_e6)
-        trade_sh = max(0.0, e6_to_float(trade.size_e6))
-        if not (0.0 < trade_p < 1.0):
-            return None
-
-        # Match exact rfq_id first; fallback to latest active quote on same (condition_id, direction)
         cand_qid = self.pending_by_rfq.get(trade.rfq_id)
         if cand_qid is None:
-            qlist = self.pending_by_cond.get((trade.condition_id, trade.direction))
-            if qlist:
-                cand_qid = qlist[-1]
-        if cand_qid is None:
+            return None
+        pq = self.pending[cand_qid]
+        earliest_ns = pq.created_ts_ns + self.latency_guard_ns
+        if trade.recv_ts_ns > now_ns or not trade.matches_quote(
+            pq.rfq_id, pq.condition_id, pq.direction, pq.leg_ids, earliest_ns
+        ):
             return None
 
-        pq = self.pending.get(cand_qid)
-        if pq is None:
-            return None
-
-        # Realistic 50ms latency guard: quote must have arrived >= 50ms before the market execution!
         latency_ns = now_ns - pq.created_ts_ns
-        if latency_ns < self.latency_guard_ns:
-            return None
+        trade_p = e6_to_float(trade.blended_price_e6)
 
         # Price competitiveness check
         fills_price = (
             (pq.direction == "BUY" and pq.quote_p <= trade_p + 1e-9)
             or (pq.direction == "SELL" and pq.quote_p >= trade_p - 1e-9)
         )
+        self._remove_pending(cand_qid)
         if not fills_price:
+            self.counts["expired"] += 1
             return None
 
-        self._remove_pending(cand_qid)
-        fill_sh = min(pq.shares, trade_sh) if trade_sh >= 5.0 else pq.shares
-        scale = fill_sh / max(1e-6, pq.shares)
-        fill_coll = pq.coll * scale
-        fill_exp = pq.exp_edge * scale
-        l_map = {k: v * scale for k, v in pq.l_map.items()}
-        m_map = {k: v * scale for k, v in pq.m_map.items()}
+        fill_e6 = min(float_to_e6(pq.shares), trade.size_e6)
+        fill_sh = e6_to_float(fill_e6)
+        price_e6 = float_to_e6(pq.quote_p)
+        unit_cost_e6 = SCALE - price_e6 if pq.direction == "BUY" else price_e6
+        fill_coll = e6_to_float(ceil_div(fill_e6 * unit_cost_e6, SCALE))
+        fill_exp = pq.exp_edge * fill_sh / pq.shares
+        l_map, m_map = _exposure_maps(pq.leg_ids, pq.match_keys, pq.direction, fill_coll)
 
         wc_gap = (trade_p - pq.fair_p) if pq.direction == "BUY" else (pq.fair_p - trade_p)
         self._fseq += 1
@@ -1073,10 +1168,7 @@ class StrategyTracker:
         )
 
         self.cash -= fill_coll
-        for k, v in l_map.items():
-            self.leg_exp[k] = self.leg_exp.get(k, 0.0) + v
-        for k, v in m_map.items():
-            self.mk_exp[k] = self.mk_exp.get(k, 0.0) + v
+        self._change_exposure(fill, 1)
         self.open_fills.append(fill)
         self.all_fills.append(fill)
         self.counts["executed"] += 1
@@ -1092,17 +1184,23 @@ class StrategyTracker:
         now_ns: int | None = None,
     ) -> list[TrackedFill]:
         """Settle any open fills whose condition_id OR all individual legs have resolved."""
-        ts_ns = now_ns or time.time_ns()
+        ts_ns = now_ns if now_ns is not None else (settlement.recv_ts_ns or time.time_ns())
+        if settlement.recv_ts_ns > ts_ns or settlement.resolved_at_ms * 1_000_000 > ts_ns:
+            return []
         settled_now: list[TrackedFill] = []
         keep: list[TrackedFill] = []
         for f in self.open_fills:
             pay_yes: float | None = None
+            if f.filled_ts_ns > ts_ns:
+                keep.append(f)
+                continue
             if f.condition_id == settlement.condition_id:
-                pay_yes = float(settlement.payout_yes)
+                if not settlement.leg_position_ids or sorted(settlement.leg_position_ids) == sorted(f.leg_ids):
+                    pay_yes = float(settlement.payout_yes)
             elif leg_resolutions and f.leg_ids and all(lid in leg_resolutions for lid in f.leg_ids):
-                pay_yes = float(np.prod([leg_resolutions[lid] for lid in f.leg_ids]))
+                pay_yes, _, _ = multiplicative_settlement([leg_resolutions[lid] for lid in f.leg_ids])
 
-            if pay_yes is None:
+            if pay_yes is None or not 0.0 <= pay_yes <= 1.0:
                 keep.append(f)
                 continue
 
@@ -1114,18 +1212,7 @@ class StrategyTracker:
             self.max_upswing = max(self.max_upswing, self.realized_pnl)
             self.max_downswing = min(self.max_downswing, self.realized_pnl - self.cum_realized_peak)
 
-            for k, v in f.l_map.items():
-                nv = self.leg_exp.get(k, 0.0) - v
-                if abs(nv) < 1e-9:
-                    self.leg_exp.pop(k, None)
-                else:
-                    self.leg_exp[k] = nv
-            for k, v in f.m_map.items():
-                nv = self.mk_exp.get(k, 0.0) - v
-                if abs(nv) < 1e-9:
-                    self.mk_exp.pop(k, None)
-                else:
-                    self.mk_exp[k] = nv
+            self._change_exposure(f, -1)
 
             f.settled = True
             f.payout_yes = pay_yes
@@ -1167,26 +1254,91 @@ class StrategyTracker:
         )
         return self.on_settlement(dummy, leg_resolutions=leg_resolutions, now_ns=now_ns)
 
-    def update_open_marks(self, leg_books: dict[str, LegBook | None]) -> None:
-        """Refresh approximate mark-to-market combo probabilities for open fills from live CLOB mids."""
+    def _price_open_same_game(
+        self,
+        unresolved_metas: list[LegMeta],
+        probs: list[float],
+        *,
+        calibrator: Soccer4DCalibrator | None,
+        match_legs_provider: Any,
+        leg_books: dict[str, LegBook | None],
+        now_ns: int,
+    ) -> float | None:
+        phys = price_combo_m7(
+            unresolved_metas,
+            probs,
+            calibrator=calibrator,
+            match_legs_provider=match_legs_provider,
+            leg_books=leg_books,
+            now_ns=now_ns,
+            corr_shock=self.corr_shock,
+            mode=self.mode,
+            compute_sensitivities=False,
+        )
+        if phys.has_unmodeled_se:
+            return None
+        return phys.fair_prob
+
+    def update_open_marks(
+        self,
+        leg_books: dict[str, LegBook | None],
+        *,
+        leg_resolutions: dict[str, float] | None = None,
+        leg_metas: dict[str, LegMeta] | None = None,
+        calibrator: Soccer4DCalibrator | None = None,
+        match_legs_provider: Any = None,
+        now_ns: int = 0,
+    ) -> None:
+        """Value known legs exactly without releasing cash before final settlement."""
+        outcomes = leg_resolutions or {}
         for f in self.open_fills:
-            probs: list[float] = []
-            ok = True
+            if not f.leg_ids:
+                continue
+            known = 1.0
+            unresolved = []
             for lid in f.leg_ids:
+                if lid in outcomes:
+                    known *= outcomes[lid]
+                else:
+                    unresolved.append(lid)
+            if known == 0.0 or not unresolved:
+                f.last_mark_yes = known
+                continue
+            # A known fraction bounds the remaining payout even if a live book is missing.
+            f.last_mark_yes = min(known, f.last_mark_yes)
+            probs: list[float] = []
+            for lid in unresolved:
                 b = leg_books.get(lid)
-                if b is None or b.best_bid is None or b.best_ask is None or b.best_ask <= b.best_bid:
-                    ok = False
+                if b is None or (now_ns and b.recv_ts_ns > now_ns):
                     break
-                p = b.vwap_mid_100 if (b.vwap_mid_100 is not None and 0.0 < b.vwap_mid_100 < 1.0) else 0.5 * (b.best_bid + b.best_ask)
-                probs.append(float(p))
-            if ok and probs:
-                # Preserve original model ratio vs independent while moving with live marginals
-                f.last_mark_yes = float(np.clip(np.prod(probs), 0.001, 0.999))
+                mid = bounded_book_mid(b)
+                if mid is None:
+                    break
+                probs.append(mid)
+            if len(probs) != len(unresolved):
+                continue
+            if f.has_se and self.mode != "naive" and len(unresolved) > 1:
+                if not leg_metas or any(lid not in leg_metas for lid in unresolved):
+                    continue
+                mark = self._price_open_same_game(
+                    [leg_metas[lid] for lid in unresolved],
+                    probs,
+                    calibrator=calibrator,
+                    match_legs_provider=match_legs_provider,
+                    leg_books=leg_books,
+                    now_ns=now_ns,
+                )
+                if mark is None:
+                    continue
+            else:
+                mark = float(np.prod(probs))
+            if 0.0 <= mark <= 1.0:
+                f.last_mark_yes = known * mark
 
     def _update_peaks(self) -> None:
         el = self.exec_locked
-        tl = el + self.pending_reserve_weight * self.pend_coll
-        pl = max((abs(v) for v in self.leg_exp.values()), default=0.0)
+        tl = el + self.pend_coll
+        pl = max(self.leg_gross.values(), default=0.0)
         pm = max((abs(v) for v in self.mk_exp.values()), default=0.0)
         cl = self.corr_locked
         self.peak_exec_locked = max(self.peak_exec_locked, el)
@@ -1216,11 +1368,15 @@ class StrategyTracker:
         rows = []
         for k, flist in sorted(groups.items(), key=lambda kv: -len(kv[1])):
             st_f = [x for x in flist if x.settled]
+            shares_all = sum(x.shares for x in flist)
+            notional_all = sum(x.shares * x.quote_p for x in flist)
             rows.append(
                 {
                     "group": k,
                     "exec": len(flist),
                     "settled": len(st_f),
+                    "shares": round(shares_all, 2),
+                    "notional_usd": round(notional_all, 2),
                     "coll_usd": round(sum(x.coll for x in flist), 2),
                     "exp_all_usd": round(sum(x.exp_edge for x in flist), 2),
                     "exp_settled_usd": round(sum(x.exp_edge for x in st_f), 2),
@@ -1236,20 +1392,82 @@ class StrategyTracker:
         e_rate_r = (c["executed"] / max(1, c["received"])) * 100.0
         se_st = [f for f in self.settled_fills if f.has_se]
         se_all = [f for f in self.all_fills if f.has_se]
+
+        exp_all = sum(f.exp_edge for f in self.all_fills)
+        exp_settled = sum(f.exp_edge for f in self.settled_fills)
+        unr_mtm = self.unrealized_mtm_pnl
+        tot_mtm = self.realized_pnl + unr_mtm
+
+        tot_shares = sum(f.shares for f in self.all_fills)
+        set_shares = sum(f.shares for f in self.settled_fills)
+        tot_notional = sum(f.shares * f.quote_p for f in self.all_fills)
+        set_notional = sum(f.shares * f.quote_p for f in self.settled_fills)
+        tot_coll = sum(f.coll for f in self.all_fills)
+        set_coll = sum(f.coll for f in self.settled_fills)
+
+        ev_sh_all_usd = (exp_all / tot_shares) if tot_shares > 1e-12 else 0.0
+        ev_sh_set_usd = (exp_settled / set_shares) if set_shares > 1e-12 else 0.0
+        real_sh_set_usd = (self.realized_pnl / set_shares) if set_shares > 1e-12 else 0.0
+
+        roi_real_bank = (self.realized_pnl / self.initial_cash * 100.0) if self.initial_cash > 0 else 0.0
+        roi_mtm_bank = (tot_mtm / self.initial_cash * 100.0) if self.initial_cash > 0 else 0.0
+        roi_exp_bank = (exp_all / self.initial_cash * 100.0) if self.initial_cash > 0 else 0.0
+        roi_real_coll = (self.realized_pnl / set_coll * 100.0) if set_coll > 1e-9 else 0.0
+        roi_exp_coll = (exp_all / tot_coll * 100.0) if tot_coll > 1e-9 else 0.0
+
+        # Realized Sharpe (unannualized per settled fill + horizon t-stat across settled fills)
+        sharpe_per_fill = 0.0
+        sharpe_run = 0.0
+        if len(self.settled_fills) >= 2:
+            arr = np.asarray([f.realized_pnl for f in self.settled_fills], dtype=float)
+            sd = float(np.std(arr, ddof=1))
+            if sd > 1e-12:
+                sharpe_per_fill = float(np.mean(arr) / sd)
+                sharpe_run = sharpe_per_fill * math.sqrt(len(arr))
+
+        # Theoretical Bernoulli expected Sharpe from quoted edge & binary variance shares^2 * p(1-p)
+        exp_var_all = sum((f.shares**2) * f.fair_p * (1.0 - f.fair_p) for f in self.all_fills)
+        sharpe_exp_run = (exp_all / math.sqrt(exp_var_all)) if exp_var_all > 1e-12 else 0.0
+        sharpe_exp_per_fill = (
+            sharpe_exp_run / math.sqrt(len(self.all_fills)) if self.all_fills else 0.0
+        )
+
         return {
             "name": self.name,
             "mode": self.mode,
             "corr_shock": self.corr_shock,
             "counts": dict(c),
-            "quote_rate_pct": round(q_rate, 2),
-            "exec_rate_of_quoted_pct": round(e_rate_q, 2),
-            "exec_rate_of_received_pct": round(e_rate_r, 2),
+            "quote_rate_pct": round(q_rate, 4),
+            "exec_rate_of_quoted_pct": round(e_rate_q, 5),
+            "exec_rate_of_received_pct": round(e_rate_r, 6),
             "settled_fills": len(self.settled_fills),
             "open_fills": len(self.open_fills),
-            "exp_pnl_all_usd": round(sum(f.exp_edge for f in self.all_fills), 2),
-            "exp_pnl_settled_usd": round(sum(f.exp_edge for f in self.settled_fills), 2),
+            "total_volume_shares": round(tot_shares, 4),
+            "settled_volume_shares": round(set_shares, 4),
+            "total_volume_notional_usd": round(tot_notional, 2),
+            "settled_volume_notional_usd": round(set_notional, 2),
+            "total_collateral_usd": round(tot_coll, 2),
+            "settled_collateral_usd": round(set_coll, 2),
+            "exp_pnl_all_usd": round(exp_all, 2),
+            "exp_pnl_settled_usd": round(exp_settled, 2),
             "realized_pnl_usd": round(self.realized_pnl, 2),
-            "unrealized_mtm_usd": round(self.unrealized_mtm_pnl, 2),
+            "unrealized_mtm_usd": round(unr_mtm, 2),
+            "total_mtm_pnl_usd": round(tot_mtm, 2),
+            "ev_per_share_all_usd": round(ev_sh_all_usd, 6),
+            "ev_per_share_all_cents": round(ev_sh_all_usd * 100.0, 4),
+            "ev_per_share_settled_usd": round(ev_sh_set_usd, 6),
+            "ev_per_share_settled_cents": round(ev_sh_set_usd * 100.0, 4),
+            "realized_pnl_per_share_usd": round(real_sh_set_usd, 6),
+            "realized_pnl_per_share_cents": round(real_sh_set_usd * 100.0, 4),
+            "roi_realized_bankroll_pct": round(roi_real_bank, 4),
+            "roi_total_mtm_bankroll_pct": round(roi_mtm_bank, 4),
+            "roi_expected_all_bankroll_pct": round(roi_exp_bank, 4),
+            "roi_realized_collateral_pct": round(roi_real_coll, 4),
+            "roi_expected_collateral_pct": round(roi_exp_coll, 4),
+            "sharpe_per_fill": round(sharpe_per_fill, 4),
+            "sharpe_run": round(sharpe_run, 4),
+            "sharpe_expected_per_fill": round(sharpe_exp_per_fill, 4),
+            "sharpe_expected_run": round(sharpe_exp_run, 4),
             "same_game_fills": len(se_all),
             "same_game_settled": len(se_st),
             "same_game_realized_usd": round(sum(f.realized_pnl for f in se_st), 2),
@@ -1258,8 +1476,10 @@ class StrategyTracker:
             "max_upswing_usd": round(self.max_upswing, 2),
             "max_upswing_pct": round(self.max_upswing / self.initial_cash * 100.0, 2),
             "cash_usd": round(self.cash, 2),
+            "free_cash_usd": round(self.cash - self.pend_coll, 2),
             "exec_locked_usd": round(self.exec_locked, 2),
             "pend_locked_usd": round(self.pend_coll, 2),
+            "reserved_usd": round(self.exec_locked + self.pend_coll, 2),
             "eff_locked_usd": round(self.exec_locked + self.pending_reserve_weight * self.pend_coll, 2),
             "pending_reserve_weight": self.pending_reserve_weight,
             "corr_locked_usd": round(self.corr_locked, 2),
@@ -1278,7 +1498,7 @@ class StrategyTracker:
             ],
             "top_legs": [
                 {"leg_id": k, "exposure_usd": round(abs(v), 2)}
-                for k, v in sorted(self.leg_exp.items(), key=lambda kv: -abs(kv[1]))[:8]
+                for k, v in sorted(self.leg_gross.items(), key=lambda kv: -kv[1])[:8]
             ],
         }
 
@@ -1329,22 +1549,19 @@ class StrategyTracker:
         self.open_fills = [f for f in self.all_fills if not f.settled]
         self.settled_fills = [f for f in self.all_fills if f.settled]
 
-        # Recompute leg_exp & mk_exp deterministically from open fills if present
-        if "leg_exp" in data and "mk_exp" in data:
-            self.leg_exp = {str(k): float(v) for k, v in (data.get("leg_exp") or {}).items()}
-            self.mk_exp = {str(k): float(v) for k, v in (data.get("mk_exp") or {}).items()}
-        else:
-            self.leg_exp.clear()
-            self.mk_exp.clear()
-            for f in self.open_fills:
-                for k, v in f.l_map.items():
-                    self.leg_exp[k] = self.leg_exp.get(k, 0.0) + v
-                for k, v in f.m_map.items():
-                    self.mk_exp[k] = self.mk_exp.get(k, 0.0) + v
+        # Rebuild old checkpoints that prorated collateral across legs.
+        self.leg_exp.clear()
+        self.leg_gross.clear()
+        self.mk_exp.clear()
+        for f in self.open_fills:
+            if len(f.match_keys) != len(f.leg_ids):
+                f.match_keys = tuple(f"pid:{lid}" for lid in f.leg_ids)
+            f.l_map, f.m_map = _exposure_maps(f.leg_ids, f.match_keys, f.direction, f.coll)
+            self._change_exposure(f, 1)
 
         self.peak_exec_locked = float(data.get("peak_exec_locked", self.exec_locked))
         self.peak_total_locked = float(data.get("peak_total_locked", self.exec_locked))
-        self.peak_leg_exp = float(data.get("peak_leg_exp", max((abs(v) for v in self.leg_exp.values()), default=0.0)))
+        self.peak_leg_exp = float(data.get("peak_leg_exp", max(self.leg_gross.values(), default=0.0)))
         self.peak_match_exp = float(data.get("peak_match_exp", max((abs(v) for v in self.mk_exp.values()), default=0.0)))
         self.peak_corr_locked = float(data.get("peak_corr_locked", self.corr_locked))
 
@@ -1361,14 +1578,19 @@ class StrategyTracker:
         self._fseq = max(int(data.get("_fseq", 0)), len(self.all_fills))
         self.pending.clear()
         self.pending_by_rfq.clear()
-        self.pending_by_cond.clear()
+        self._next_expire_ns = 0
+        self.pend_leg_gross.clear()
         self.pend_leg.clear()
         self.pend_mk.clear()
         self.pend_coll = 0.0
+        self._update_peaks()
 
 
-def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | None:
-    """Stream existing Parquet & JSONL logs in O(1) RAM to backfill a checkpoint when none exists yet."""
+def reconstruct_checkpoint_from_logs(
+    data_dir: str | Path, *, as_of_ns: int | None = None
+) -> dict[str, Any] | None:
+    """Stream decisions and replay the much smaller fill and settlement ledger in time order."""
+    cutoff = as_of_ns if as_of_ns is not None else time.time_ns()
     base = Path(data_dir)
     pq_dir = base / "parquet"
     jl_dir = base / "jsonl"
@@ -1406,24 +1628,26 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
     def _iter_stream_rows(stream: str, columns: list[str] | None = None):
         if pq_dir.exists():
             for pf_path in sorted((pq_dir / stream).rglob("*.parquet")):
-                with contextlib.suppress(Exception):
-                    pf = pq.ParquetFile(pf_path)
+                with pq.ParquetFile(pf_path) as pf:
                     avail = set(pf.schema_arrow.names)
                     use_cols = [c for c in columns if c in avail] if columns else None
                     for batch in pf.iter_batches(batch_size=16_384, columns=use_cols):
-                        for row in batch.to_pylist():
-                            yield row
+                        yield from batch.to_pylist()
         if jl_dir.exists():
             for jf in sorted((jl_dir / stream).glob("*.jsonl")):
-                with contextlib.suppress(OSError), open(jf, "r", encoding="utf-8", errors="replace") as f:
+                with jf.open(encoding="utf-8", errors="replace") as f:
                     for line in f:
                         s = line.strip()
                         if not s:
                             continue
-                        with contextlib.suppress(json.JSONDecodeError):
+                        try:
                             obj = json.loads(s)
-                            if isinstance(obj, dict):
-                                yield obj
+                        except json.JSONDecodeError:
+                            if line.endswith("\n"):
+                                raise
+                            continue  # incomplete trailing write after an interrupted shutdown
+                        if isinstance(obj, dict):
+                            yield obj
 
     # 2. Stream rfq_decisions for exact funnel counts, rejects, recent decisions, and start timestamp
     counts = {"received": 0, "quoted": 0, "rejected": 0, "expired": 0, "executed": 0}
@@ -1435,8 +1659,10 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
         "has_se", "accepted", "reason", "explanation", "eval_ms",
     ]
     for r in _iter_stream_rows("rfq_decisions", columns=dec_cols):
-        counts["received"] += 1
         ts_ns = int(r.get("ts_ns") or 0)
+        if ts_ns > cutoff:
+            continue
+        counts["received"] += 1
         if ts_ns > 0 and (earliest_ts_ns == 0 or ts_ns < earliest_ts_ns):
             earliest_ts_ns = ts_ns
         acc = bool(r.get("accepted"))
@@ -1463,60 +1689,69 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
             }
         )
 
-    if counts["received"] == 0 and tot_pq_files == 0:
-        return None
-
-    # 3. Reconstruct primary fills (and shadow execution counts) from paper_executions
-    seen_fill_keys: set[tuple[str, int]] = set()
-    primary_fills: list[dict[str, Any]] = []
+    # 3. Executions are logged once per RFQ, including shadow-only wins.
+    primary = StrategyTracker("m7_default", is_primary=True)
+    shadows = {
+        "naive_rho0": StrategyTracker("naive_rho0", mode="naive"),
+        "m7_shock_-0.15": StrategyTracker("m7_shock_-0.15", corr_shock=-0.15),
+        "m7_shock_+0.15": StrategyTracker("m7_shock_+0.15", corr_shock=0.15),
+    }
+    for tracker in [primary, *shadows.values()]:
+        tracker.counts = dict(counts)
+        tracker.rejects = dict(rejects)
+    events: list[tuple[int, StrategyTracker | None, TrackedFill | Settlement]] = []
+    seen_rfqs: set[str] = set()
     recent_fills: deque[dict[str, Any]] = deque(maxlen=80)
-    shadow_exec_counts = {"naive_rho0": 0, "m7_shock_-0.15": 0, "m7_shock_+0.15": 0}
-    fseq = 0
+
+    def decoded(value: Any) -> Any:
+        return json.loads(value) if isinstance(value, str) and value else value
+
     for r in _iter_stream_rows("paper_executions"):
         ts_ns = int(r.get("ts_ns") or 0)
         rfq_id = str(r.get("rfq_id") or "")
-        sh_raw = r.get("shadow_fills_json")
-        if sh_raw:
-            with contextlib.suppress(Exception):
-                sh_map = json.loads(sh_raw) if isinstance(sh_raw, str) else sh_raw
-                if isinstance(sh_map, dict):
-                    for k in shadow_exec_counts:
-                        if sh_map.get(k):
-                            shadow_exec_counts[k] += 1
+        if ts_ns > cutoff or rfq_id in seen_rfqs:
+            continue
+        positions = decoded(r.get("shadow_positions_json")) or {}
+        flags = decoded(r.get("shadow_fills_json")) or {}
+        if not (r.get("primary_filled") or positions or any(flags.values())):
+            continue
+        seen_rfqs.add(rfq_id)
+        if ts_ns > 0 and (not earliest_ts_ns or ts_ns < earliest_ts_ns):
+            earliest_ts_ns = ts_ns
+        for name, tracker in shadows.items():
+            if name in positions:
+                fill = TrackedFill.from_dict(positions[name])
+                if fill.filled_ts_ns > cutoff:
+                    continue
+                events.append((fill.filled_ts_ns, tracker, fill))
+            elif not flags.get(name):
+                continue
+            # Old boolean-only logs prove a fill occurred but cannot reconstruct its terms.
+            tracker.counts["executed"] += 1
         if not r.get("primary_filled"):
             continue
-        fkey = (rfq_id, ts_ns)
-        if fkey in seen_fill_keys:
-            continue
-        seen_fill_keys.add(fkey)
-        fseq += 1
-        leg_ids = []
-        raw_lids = r.get("leg_position_ids_json")
-        if raw_lids:
-            with contextlib.suppress(Exception):
-                leg_ids = json.loads(raw_lids) if isinstance(raw_lids, str) else list(raw_lids)
+        primary.counts["executed"] += 1
+        fseq = primary.counts["executed"]
+        leg_ids = decoded(r.get("leg_position_ids_json")) or []
+        match_keys = decoded(r.get("match_keys_json")) or []
         direction = str(r.get("direction") or "BUY")
-        sign_dir = 1.0 if direction == "BUY" else -1.0
         coll = float(r.get("fill_coll_usd") or 0.0)
-        k_l = max(1, len(leg_ids))
-        l_map = {str(lid): sign_dir * coll / k_l for lid in leg_ids}
-        m_map = {f"pid:{lid}": coll / k_l for lid in leg_ids}
         fair_p = float(r.get("fair_p") or 0.5)
         quote_p = float(r.get("quote_p") or fair_p)
         trade_p = float(r.get("trade_p") or quote_p)
         exp_edge = float(r.get("fill_exp_edge_usd") or 0.0)
         shares = float(r.get("fill_shares") or 0.0)
-        fill_id = f"m7_default-f-{fseq:06d}"
+        fill_id = str(r.get("fill_id") or f"m7_default-f-{fseq:06d}")
         fdict = {
             "fill_id": fill_id,
-            "quote_id": "",
+            "quote_id": str(r.get("quote_id") or ""),
             "rfq_id": rfq_id,
             "condition_id": str(r.get("condition_id") or ""),
             "direction": direction,
             "leg_ids": [str(x) for x in leg_ids],
-            "match_keys": [f"pid:{x}" for x in leg_ids],
+            "match_keys": match_keys,
             "market_type": str(r.get("market_type") or "other"),
-            "n_legs": int(r.get("n_legs") or k_l),
+            "n_legs": int(r.get("n_legs") or len(leg_ids)),
             "has_se": bool(r.get("has_se")),
             "model_tag": str(r.get("model_tag") or ""),
             "fair_p": fair_p,
@@ -1528,16 +1763,10 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
             "coll": coll,
             "exp_edge": exp_edge,
             "filled_ts_ns": ts_ns,
-            "l_map": l_map,
-            "m_map": m_map,
-            "settled": False,
-            "payout_yes": None,
-            "settled_ts_ns": None,
-            "realized_pnl": 0.0,
             "last_mark_yes": fair_p,
             "explanation": f"[{r.get('model_tag') or 'm7'}] restored fill quote={quote_p:.3f} vs trade={trade_p:.3f}",
         }
-        primary_fills.append(fdict)
+        events.append((ts_ns, primary, TrackedFill.from_dict(fdict)))
         recent_fills.append(
             {
                 "ts_utc": str(r.get("ts_utc") or "")[11:19],
@@ -1557,90 +1786,81 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
             }
         )
 
-    counts["executed"] = len(primary_fills)
-    counts["expired"] = max(0, counts["quoted"] - counts["executed"])
+    if not counts["received"] and not seen_rfqs:
+        return None
 
-    # 4. Stream settlements to settle any already-resolved restored fills
-    leg_resolutions: dict[str, float] = {}
-    cond_payouts: dict[str, tuple[float, int]] = {}
+    # 4. Apply each resolution at the first timestamp when the desk could know it.
     for r in _iter_stream_rows("settlements"):
-        cid = str(r.get("condition_id") or "")
-        py = r.get("payout_yes")
-        ts_ns = int(r.get("ts_ns") or 0)
-        if cid and py is not None:
-            cond_payouts[cid] = (float(py), ts_ns)
-        lids_raw = r.get("leg_position_ids_json")
-        outs_raw = r.get("leg_outcomes_json")
-        if lids_raw and outs_raw:
-            with contextlib.suppress(Exception):
-                lids = json.loads(lids_raw) if isinstance(lids_raw, str) else lids_raw
-                outs = json.loads(outs_raw) if isinstance(outs_raw, str) else outs_raw
-                for lid, ov in zip(lids, outs, strict=False):
-                    leg_resolutions[str(lid)] = float(ov)
-
-    # Replay restored fills into a temporary StrategyTracker to get exact cash/exposures/peaks/settlements
-    tmp_p = StrategyTracker("m7_default", mode="m7", is_primary=True)
-    tmp_p.counts = counts
-    tmp_p.rejects = rejects
-    for fd in primary_fills:
-        f = TrackedFill.from_dict(fd)
-        tmp_p.cash -= f.coll
-        for k, v in f.l_map.items():
-            tmp_p.leg_exp[k] = tmp_p.leg_exp.get(k, 0.0) + v
-        for k, v in f.m_map.items():
-            tmp_p.mk_exp[k] = tmp_p.mk_exp.get(k, 0.0) + v
-        tmp_p.open_fills.append(f)
-        tmp_p.all_fills.append(f)
-        tmp_p._update_peaks()
-    for cid, (py, ts_ns) in cond_payouts.items():
+        resolved_ms = int(r.get("resolved_at_ms") or 0)
+        ts_ns = max(
+            int(r.get("ts_ns") or 0),
+            int(r.get("recv_ts_ns") or 0),
+            resolved_ms * 1_000_000,
+        )
+        if not 0 < ts_ns <= cutoff:
+            continue
+        lids = tuple(str(x) for x in (decoded(r.get("leg_position_ids_json")) or []))
+        outcomes = tuple(float(x) for x in (decoded(r.get("leg_outcomes_json")) or []))
+        if len(lids) != len(outcomes):
+            raise ValueError("Invalid leg outcomes in settlement log")
+        payout = r.get("payout_yes")
+        if outcomes:
+            product, _, _ = multiplicative_settlement(outcomes)
+            if payout is not None and not abs(float(payout) - product) <= 1e-9:
+                raise ValueError("Inconsistent combo payout in settlement log")
+            payout = product
+        if payout is None:
+            continue
         st = Settlement(
-            condition_id=cid,
-            rfq_id="",
-            leg_position_ids=(),
-            leg_outcomes=(),
-            payout_yes=py,
-            payout_no=1.0 - py,
-            settlement_mode="restored",
-            resolved_at_ms=ts_ns // 1_000_000,
+            condition_id=str(r.get("condition_id") or ""),
+            leg_position_ids=lids,
+            leg_outcomes=outcomes,
+            payout_yes=float(payout),
+            payout_no=1.0 - float(payout),
+            settlement_mode=r.get("settlement_mode") or "BINARY",
+            resolved_at_ms=resolved_ms,
             recv_ts_ns=ts_ns,
         )
-        tmp_p.on_settlement(st, leg_resolutions=leg_resolutions, now_ns=ts_ns)
-    tmp_p.settle_resolved_legs(leg_resolutions)
+        events.append((ts_ns, None, st))
 
-    # 5. Reconstruct exposure time-series from infra_health heartbeats
-    exp_series: deque[dict[str, Any]] = deque(maxlen=600)
-    for r in _iter_stream_rows("infra_health"):
-        if r.get("event_type") == "heartbeat":
-            ts_ns = int(r.get("ts_ns") or 0)
-            if ts_ns > 0:
-                exp_series.append(
-                    {
-                        "ts_ms": ts_ns // 1_000_000,
-                        "exec_locked": round(float(r.get("exec_locked") or 0.0), 2),
-                        "pend_locked": 0.0,
-                        "corr_locked": round(float(r.get("corr_locked") or 0.0), 2),
-                        "peak_match_exp": round(tmp_p.peak_match_exp, 2),
-                        "realized_pnl": round(float(r.get("realized_pnl") or 0.0), 2),
-                    }
-                )
-    tmp_p.exposure_series = exp_series
-    tmp_p._qseq = counts["quoted"]
-    tmp_p._fseq = len(primary_fills)
+    leg_resolutions: dict[str, float] = {}
+    trackers = [primary, *shadows.values()]
+    # Stable sort keeps fills before simultaneous settlements. Peak exposure and
+    # drawdown must reflect only positions that were actually open at that time.
+    for ts_ns, owner, event in sorted(events, key=lambda item: item[0]):
+        if isinstance(event, Settlement):
+            for lid, value in zip(event.leg_position_ids, event.leg_outcomes, strict=True):
+                if leg_resolutions.setdefault(lid, value) != value:
+                    raise ValueError(f"Conflicting settlements for leg {lid}")
+            for tracker in trackers:
+                tracker.on_settlement(event, leg_resolutions=leg_resolutions, now_ns=ts_ns)
+            continue
+        assert owner is not None
+        if len(event.match_keys) != len(event.leg_ids):
+            event.match_keys = tuple(f"pid:{lid}" for lid in event.leg_ids)
+        event.l_map, event.m_map = _exposure_maps(
+            event.leg_ids, event.match_keys, event.direction, event.coll
+        )
+        owner.cash -= event.coll
+        owner._change_exposure(event, 1)
+        owner.open_fills.append(event)
+        owner.all_fills.append(event)
+        owner.record_snapshot(ts_ns)
+        if event.leg_ids and all(lid in leg_resolutions for lid in event.leg_ids):
+            owner.settle_resolved_legs(leg_resolutions, now_ns=ts_ns)
 
-    # Approximate shadow counts from logs (so correlation sensitivity table starts consistent)
-    shadows_ckpt: dict[str, dict[str, Any]] = {}
-    for sh_name, sh_exec in shadow_exec_counts.items():
-        sh_c = dict(counts)
-        sh_c["executed"] = sh_exec
-        sh_c["expired"] = max(0, sh_c["quoted"] - sh_exec)
-        shadows_ckpt[sh_name] = {"name": sh_name, "counts": sh_c, "rejects": dict(rejects)}
+    for tracker in trackers:
+        tracker.update_open_marks({}, leg_resolutions=leg_resolutions)
+        tracker._qseq = tracker.counts["quoted"]
+        tracker._fseq = tracker.counts["executed"]
+        tracker.counts["expired"] = max(0, tracker._qseq - tracker._fseq)
 
     return {
         "version": 1,
-        "saved_ts_ns": time.time_ns(),
-        "started_ts_ns": earliest_ts_ns or time.time_ns(),
-        "primary": tmp_p.to_checkpoint(),
-        "shadows": shadows_ckpt,
+        "saved_ts_ns": cutoff,
+        "started_ts_ns": earliest_ts_ns or cutoff,
+        "primary": primary.to_checkpoint(),
+        "shadows": {name: tracker.to_checkpoint() for name, tracker in shadows.items()},
         "storage": {
             "total_compacted_files": tot_pq_files,
             "total_compacted_rows": tot_pq_rows,
@@ -1654,12 +1874,12 @@ def reconstruct_checkpoint_from_logs(data_dir: str | Path) -> dict[str, Any] | N
 
 
 # ---------------------------------------------------------------------------
-# 3. 30-Minute Short Explanatory Report Engine (All 7 Totalis Metrics)
+# 3. 30-Minute Short Explanatory Report Engine
 # ---------------------------------------------------------------------------
 
 
 class ReportEngine:
-    """Writes concise, plain-English 30-minute reports (Markdown + JSON) covering all 7 Totalis metrics."""
+    """Writes concise, plain-English 30-minute reports (Markdown + JSON) matching replay metrics."""
 
     def __init__(self, data_dir: str | Path) -> None:
         self.reports_dir = Path(data_dir) / "reports"
@@ -1728,18 +1948,20 @@ class ReportEngine:
         if c["executed"] == 0:
             takeaway = (
                 f"Bot is healthy and quoting ({c['quoted']:,} quotes / {ps['quote_rate_pct']:.1f}% rate), "
-                f"waiting for first real market clearing fill (50ms latency buffer active)."
+                f"waiting for first real market price-match fill."
             )
         elif ps["settled_fills"] == 0:
             takeaway = (
-                f"{c['executed']:,} live paper fills captured (${ps['exp_pnl_all_usd']:+,.2f} expected edge); "
+                f"{c['executed']:,} live paper fills captured (${ps['exp_pnl_all_usd']:+,.2f} expected edge, "
+                f"{ps['ev_per_share_all_cents']:+.2f}c/sh across {ps['total_volume_shares']:,.1f} sh); "
                 f"matches still in progress before binary settlement."
             )
         else:
             takeaway = (
-                f"Realized P&L is ${ps['realized_pnl_usd']:+,.2f} across {ps['settled_fills']:,} settled fills "
-                f"(expected ${ps['exp_pnl_settled_usd']:+,.2f}; max downswing ${ps['max_downswing_usd']:+,.2f} / "
-                f"{ps['max_downswing_pct']:+.2f}% of $50k)."
+                f"Realized P&L is ${ps['realized_pnl_usd']:+,.2f} ({ps['roi_realized_bankroll_pct']:+.2f}% ROI, "
+                f"Sharpe {ps['sharpe_per_fill']:+.2f}/fill) across {ps['settled_fills']:,} settled fills "
+                f"(expected ${ps['exp_pnl_settled_usd']:+,.2f} / {ps['ev_per_share_all_cents']:+.2f}c/sh; "
+                f"max downswing ${ps['max_downswing_usd']:+,.2f} / {ps['max_downswing_pct']:+.2f}% of $50k)."
             )
 
         md_text = "\n".join(
@@ -1750,20 +1972,24 @@ class ReportEngine:
                 "",
                 "## 1–2. RFQ Funnel & Rates",
                 f"- **Received (non-bot):** `{c['received']:,}` *(bot filter dropped `{infra.get('bot_dropped', 0):,}` spam RFQs)*",
-                f"- **Quoted:** `{c['quoted']:,}` (**{ps['quote_rate_pct']:.1f}%** quote rate)",
+                f"- **Quoted:** `{c['quoted']:,}` (**{ps['quote_rate_pct']:.2f}%** quote rate)",
                 f"- **Rejected:** `{c['rejected']:,}` ({top_rej})",
                 f"- **Expired / Outbid:** `{c['expired']:,}`",
-                f"- **Executed (50ms latency guard):** `{c['executed']:,}` (**{ps['exec_rate_of_quoted_pct']:.1f}%** of quoted | **{ps['exec_rate_of_received_pct']:.2f}%** of received)",
+                f"- **Executed (price-match):** `{c['executed']:,}` (**{ps['exec_rate_of_quoted_pct']:.4f}%** of quoted | **{ps['exec_rate_of_received_pct']:.5f}%** of received)",
                 "",
-                "## 3–4. P&L & Excursions ($50,000 Bankroll)",
+                "## 3–4. P&L & Excursions, Volume, EV/Share, ROI & Sharpe ($50,000 Bankroll)",
+                f"- **Volume Processed:** `{ps['total_volume_shares']:,.2f}` shares | `${ps['total_volume_notional_usd']:,.2f}` notional | `${ps['total_collateral_usd']:,.2f}` maker collateral",
+                f"- **EV per Share:** `{ps['ev_per_share_all_cents']:+.3f}c/sh` all fills (`{ps['ev_per_share_settled_cents']:+.3f}c/sh` settled | `{ps['realized_pnl_per_share_cents']:+.3f}c/sh` realized)",
                 f"- **Expected P&L:** `${ps['exp_pnl_all_usd']:+,.2f}` all fills (`${ps['exp_pnl_settled_usd']:+,.2f}` settled)",
-                f"- **Realized Settlement P&L:** `${ps['realized_pnl_usd']:+,.2f}` (`{ps['settled_fills']:,}` settled / `{ps['open_fills']:,}` open, MTM `${ps['unrealized_mtm_usd']:+,.2f}`)",
+                f"- **Realized Settlement P&L:** `${ps['realized_pnl_usd']:+,.2f}` (`{ps['settled_fills']:,}` settled / `{ps['open_fills']:,}` open, MTM `${ps['unrealized_mtm_usd']:+,.2f}`, Total `${ps['total_mtm_pnl_usd']:+,.2f}`)",
+                f"- **ROI:** `{ps['roi_realized_bankroll_pct']:+.3f}%` realized on `$50k` (`{ps['roi_total_mtm_bankroll_pct']:+.3f}%` total MTM | `{ps['roi_expected_all_bankroll_pct']:+.3f}%` expected | `{ps['roi_realized_collateral_pct']:+.2f}%` on settled collateral)",
+                f"- **Sharpe:** `{ps['sharpe_per_fill']:+.3f}` / settled fill (`{ps['sharpe_run']:+.2f}` run t-stat | `{ps['sharpe_expected_per_fill']:+.3f}` expected / fill)",
                 f"- **Max Downswing:** `${ps['max_downswing_usd']:+,.2f}` (`{ps['max_downswing_pct']:+.2f}%` of `$50k`)",
                 f"- **Max Upswing:** `${ps['max_upswing_usd']:+,.2f}` (`{ps['max_upswing_pct']:+.2f}%` of `$50k`)",
                 "",
                 "## 5. Inventory & Correlated Exposure Over Time",
-                f"- **Current Locked:** `${ps['exec_locked_usd']:,.0f}` executed + `${ps['pend_locked_usd']:,.0f}` pending (`${ps['cash_usd']:,.0f}` free cash)",
-                f"- **Peak Locked / Cap:** `${ps['peak_total_locked_usd']:,.0f}` / `$25,000`",
+                f"- **Current Locked:** `${ps['exec_locked_usd']:,.0f}` executed + `${ps['pend_locked_usd']:,.0f}` pending (`${ps['free_cash_usd']:,.0f}` free cash)",
+                f"- **Peak Locked / Cap:** `${ps['peak_total_locked_usd']:,.0f}` / `${primary.max_port_locked:,.0f}`",
                 f"- **Peak Single-Match (`match_key`) Exposure:** `${ps['peak_match_exp_usd']:,.0f}` / `$3,000`",
                 f"- **Peak Single-Leg Exposure:** `${ps['peak_leg_exp_usd']:,.0f}` / `$1,500`",
                 f"- **Peak Same-Game Correlated Locked:** `${ps['peak_corr_locked_usd']:,.0f}`",

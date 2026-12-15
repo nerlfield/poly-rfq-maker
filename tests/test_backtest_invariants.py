@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -250,7 +251,7 @@ def test_paper_executor_vs_replay_engine_zero_decision_parity(tmp_path: Path) ->
         seq += 1
         tr = dataset.rfq_trades_map.get(req.rfq_id)
         if tr is not None:
-            tr_ts = max(req.recv_ts_ns + 500_000_000, tr.executed_at_ms * 1_000_000)
+            tr_ts = max(tr.recv_ts_ns, tr.executed_at_ms * 1_000_000)
             heapq.heappush(events, (tr_ts, PRIO_FILL_RESOLUTION, seq, tr))
             seq += 1
 
@@ -527,6 +528,9 @@ def test_replay_inventory_close_pnl_reconciliation_last_look_cap_and_paper_revis
         t0,
     )
     b_init = {"p1": snaps[0], "p2": snaps[1]}
+    late = dataclasses.replace(rfq_big, rfq_id="late", submission_deadline_ms=t0 // 1_000_000 + 5)
+    assert paper.on_rfq(late, b_init, [lm1, lm2], now_ns=t0).reason == "MISSED_DEADLINE"
+    assert not port_p.pending
     paper.on_rfq(rfq_big, b_init, [lm1, lm2], now_ns=t0)
     b_rev = dict(b_init)
     b_rev["p1"] = LegBook(
@@ -539,9 +543,17 @@ def test_replay_inventory_close_pnl_reconciliation_last_look_cap_and_paper_revis
         bid_depth_100=500,
         ask_depth_100=500,
         spread=0.02,
-        recv_ts_ns=t0 + 1_000_000_000,
+        recv_ts_ns=t0 + 100_000_000,
     )
-    stage = paper.revise_or_cancel_if_moved("r-big", b_rev, now_ns=t0 + 1_000_000_000)
+    stage = paper.revise_or_cancel_if_moved("r-big", b_rev, now_ns=t0 + 100_000_000)
     assert stage == "REVISED"
+    # A better price after the submission window cannot replace the accepted revision.
+    b_late = dict(b_rev)
+    b_late["p1"] = dataclasses.replace(
+        b_rev["p1"], best_bid=0.44, best_ask=0.46, vwap_mid_100=0.45,
+        microprice=0.45, recv_ts_ns=t0 + 500_000_000,
+    )
+    assert paper.revise_or_cancel_if_moved("r-big", b_late, now_ns=t0 + 500_000_000) is None
+    assert len(port_p.pending) == 1
     assert port_p.pending_locked_usd <= cfg_p.risk.single_combo_max_loss_usd + 0.01
     port_p.assert_conservation()

@@ -30,6 +30,7 @@ class FeedsConfig:
     clob_ws_tokens_per_socket: int = 1000
     clob_ws_max_sockets: int = 12
     clob_ws_max_tracked_legs: int = 12000
+    clob_ws_dedup_complements: bool = False
     catalog_refresh_interval_s: float = 300.0
     settlement_poll_interval_s: float = 120.0
     snapshot_emit_interval_s: float = 15.0
@@ -40,7 +41,8 @@ class FeedsConfig:
 
     # Anti-bot requester rate filter (sliding 60s window; exponential ban up to 3 days / 72h)
     bot_filter_enabled: bool = True
-    bot_filter_max_requests_per_min: int = 50
+    bot_filter_max_requests_per_min: int = 30
+    bot_filter_min_trade_conversion: float = 0.002
     bot_filter_window_s: float = 60.0
     bot_filter_initial_ban_s: float = 300.0
     bot_filter_backoff_base: float = 2.0
@@ -96,6 +98,17 @@ class PricingConfig:
     max_trailing_jump_reject: float = 0.0
     trailing_jump_window_s: float = 180.0
     reject_unmodeled_same_game: bool = False
+
+
+def configure_desk_pricing(cfg: PricingConfig) -> None:
+    """Use the same M7 settings in the streaming desk and recorded replay."""
+    cfg.use_physics_m7 = True
+    cfg.reject_live_sports = True
+    cfg.max_trailing_jump_reject = 0.04
+    cfg.trailing_jump_window_s = 180.0
+    cfg.reject_unmodeled_same_game = True
+    cfg.max_leg_stale_ms_live_sports = 15_000.0
+    cfg.max_leg_stale_ms_default = 15_000.0
 
 
 @dataclass(slots=True)

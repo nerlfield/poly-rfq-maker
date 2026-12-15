@@ -318,7 +318,8 @@ def build_backtest_report(result: ReplayResult) -> BacktestReport:
     quote_rate = n_quoted / n_recv if n_recv else 0.0
     exec_of_q = n_exec / n_quoted if n_quoted else 0.0
     exec_overall = n_exec / n_recv if n_recv else 0.0
-    miss_rate = n_missed / n_quoted if n_quoted else 0.0
+    attempts = n_quoted + n_missed
+    miss_rate = n_missed / attempts if attempts else 0.0
     ll_rate = (
         result.last_look_declines / result.last_look_requests if result.last_look_requests else 0.0
     )

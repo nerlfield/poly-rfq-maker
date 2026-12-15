@@ -73,7 +73,7 @@ def _make_leg(
         title=title,
         tags=("sports", "soccer"),
         combo_status="enabled",
-        end_ts_ms=0,
+        end_ts_ms=2_000_000_000_000,
         is_live=is_live,
     )
 
@@ -594,7 +594,7 @@ def test_report_engine_and_web_desk_endpoints(tmp_path: Path) -> None:
     infra = {"rfq_ws_conns": 1, "rfq_reconnects": 0, "clob_books": 250, "clob_reconnects": 0, "eval_p50_ms": 0.4, "eval_p95_ms": 1.2, "eval_p99_ms": 2.1, "cpu_pct": 3.5, "ram_mb": 120.0, "disk_free_gib": 50.0, "compacted_files": 2}
     rec = eng.generate(primary=primary, shadows=shadows, infra=infra, started_ts_ns=time.time_ns() - 60_000_000_000, label="30m")
 
-    # Verify all 7 Totalis report sections are present
+    # Verify all required report sections are present
     md = rec["markdown"]
     for heading in (
         "RFQ Funnel & Rates",

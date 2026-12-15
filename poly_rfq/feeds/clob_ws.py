@@ -267,6 +267,84 @@ class OrderBookState:
         )
 
 
+def mirror_leg_book(book: LegBook, target_position_id: str) -> LegBook:
+    """Exact Polymarket CTF binary complement mirror: NO_bid = 1 - YES_ask, NO_ask = 1 - YES_bid."""
+
+    def _inv(val: float | None) -> float | None:
+        if val is None or not math.isfinite(val):
+            return None
+        v = round(1.0 - float(val), 6)
+        return v if 0.0 < v < 1.0 else None
+
+    bb = _inv(book.best_ask)
+    ba = _inv(book.best_bid)
+    # Mirror full L2 levels when present (live WS), preserving descending bids / ascending asks
+    bids = tuple(
+        BookLevel(price=p, size=lvl.size)
+        for lvl in book.asks
+        if (p := _inv(lvl.price)) is not None
+    )
+    asks = tuple(
+        BookLevel(price=p, size=lvl.size)
+        for lvl in book.bids
+        if (p := _inv(lvl.price)) is not None
+    )
+    spread = round(ba - bb, 6) if (bb is not None and ba is not None and ba > bb) else None
+    if bids or asks:
+        l2_bb = bids[0].price if bids else None
+        l2_ba = asks[0].price if asks else None
+        l2_bid_synced = l2_bb is not None and bb is not None and abs(l2_bb - bb) <= 1e-6
+        l2_ask_synced = l2_ba is not None and ba is not None and abs(l2_ba - ba) <= 1e-6
+        bb_sz = bids[0].size if l2_bid_synced else 0.0
+        ba_sz = asks[0].size if l2_ask_synced else 0.0
+        micro: float | None = None
+        if bb is not None and ba is not None and ba > bb:
+            if (bb_sz + ba_sz) > 0.0 and l2_bid_synced and l2_ask_synced:
+                micro = (bb * ba_sz + ba * bb_sz) / (bb_sz + ba_sz)
+            else:
+                micro = 0.5 * (bb + ba)
+        vwap_b100, bid_d100 = compute_vwap_price(bids, 100.0)
+        vwap_a100, ask_d100 = compute_vwap_price(asks, 100.0)
+        vwap100 = (
+            0.5 * (vwap_b100 + vwap_a100)
+            if (l2_bid_synced and l2_ask_synced and vwap_b100 is not None and vwap_a100 is not None)
+            else micro
+        )
+        vwap_b250, _ = compute_vwap_price(bids, 250.0)
+        vwap_a250, _ = compute_vwap_price(asks, 250.0)
+        vwap250 = (
+            0.5 * (vwap_b250 + vwap_a250)
+            if (l2_bid_synced and l2_ask_synced and vwap_b250 is not None and vwap_a250 is not None)
+            else vwap100
+        )
+    else:
+        micro = _inv(book.microprice)
+        vwap100 = _inv(book.vwap_mid_100)
+        vwap250 = _inv(book.vwap_mid_250)
+        bid_d100 = book.ask_depth_100
+        ask_d100 = book.bid_depth_100
+
+    return LegBook(
+        leg_position_id=str(target_position_id),
+        bids=bids,
+        asks=asks,
+        best_bid=bb,
+        best_ask=ba,
+        vwap_mid_100=vwap100,
+        vwap_mid_250=vwap250,
+        microprice=micro,
+        bid_depth_100=bid_d100,
+        ask_depth_100=ask_d100,
+        spread=spread,
+        last_trade_price=_inv(book.last_trade_price),
+        tick_size=book.tick_size,
+        exchange_ts_ms=book.exchange_ts_ms,
+        recv_ts_ns=book.recv_ts_ns,
+        observed_ts_ns=book.observed_ts_ns,
+        conn_id=book.conn_id,
+    )
+
+
 def leg_book_to_snapshot_record(book: LegBook, *, now_ns: int, trigger: str) -> dict[str, Any]:
     age_ms = max(0.0, (now_ns - book.recv_ts_ns) / 1e6) if book.recv_ts_ns > 0 else float("inf")
     return {
@@ -386,6 +464,10 @@ class ClobMarketListener:
                 return False
             evict_tok, evict_shard_idx = self._token_to_shard.popitem(last=False)
             self._token_sub_mono.pop(evict_tok, None)
+            evict_pid = self.catalog.get_position_id_for_clob(evict_tok)
+            if evict_pid:
+                self._books.pop(evict_pid, None)
+            self._books.pop(evict_tok, None)
             target_shard = self._shards[evict_shard_idx]
             target_shard.tokens.pop(evict_tok, None)
             with contextlib.suppress(asyncio.QueueFull):
@@ -401,13 +483,29 @@ class ClobMarketListener:
     def request_subscribe_position_ids(self, position_ids: Sequence[str]) -> int:
         """Schedule CLOB WS subscriptions for active (unresolved) leg position IDs."""
         added = 0
+        dedup = bool(self.config.clob_ws_dedup_complements)
         for pid in position_ids:
             pid_s = str(pid)
             if self.catalog.get_leg_resolution(pid_s) is not None:
                 continue
             if not self.catalog.has_clob_mapping(pid_s):
                 continue
-            clob_id = self.catalog.get_clob_token_id(pid_s)
+            target_pid = pid_s
+            if dedup:
+                comp_pid = self.catalog.get_complement_position_id(pid_s)
+                if comp_pid is not None and self.catalog.has_clob_mapping(comp_pid):
+                    if self.catalog.get_leg_resolution(comp_pid) is not None:
+                        continue
+                    comp_clob = self.catalog.get_clob_token_id(comp_pid)
+                    direct_clob = self.catalog.get_clob_token_id(pid_s)
+                    if comp_clob in self._token_to_shard:
+                        # Complement already subscribed -> pin it hot; get_leg_book mirrors exact 1-p book
+                        self._token_to_shard.move_to_end(comp_clob)
+                        continue
+                    if direct_clob not in self._token_to_shard:
+                        # Pick deterministic canonical token per binary market -> 2x effective socket capacity
+                        target_pid = pid_s if pid_s <= comp_pid else comp_pid
+            clob_id = self.catalog.get_clob_token_id(target_pid)
             if self._assign_token_to_shard(clob_id):
                 added += 1
         return added
@@ -468,11 +566,17 @@ class ClobMarketListener:
         return self.unsubscribe_position_ids(pids, mark_resolved=mark_resolved)
 
     def get_leg_book(self, leg_position_id: str) -> LegBook | None:
-        state = self._books.get(str(leg_position_id))
-        if state is None:
-            return None
-        self._books.move_to_end(str(leg_position_id))
-        return state.to_leg_book()
+        pid_s = str(leg_position_id)
+        direct = self._books.get(pid_s)
+        comp_pid = self.catalog.get_complement_position_id(pid_s)
+        comp = self._books.get(comp_pid) if comp_pid is not None else None
+        if direct is not None and (comp is None or direct.recv_ts_ns >= comp.recv_ts_ns):
+            self._books.move_to_end(pid_s)
+            return direct.to_leg_book()
+        if comp is not None and comp_pid is not None:
+            self._books.move_to_end(comp_pid)
+            return mirror_leg_book(comp.to_leg_book(), pid_s)
+        return None
 
     def get_dirty_books(self, *, clear_dirty: bool = True) -> list[LegBook]:
         out: list[LegBook] = []
@@ -798,6 +902,17 @@ class ClobMarketListener:
         except (TypeError, ValueError):
             return 0
 
+    def _emit_book_update(self, state: OrderBookState) -> None:
+        if self.on_book_update is None:
+            return
+        book = state.to_leg_book()
+        self.on_book_update(book)
+        comp_pid = self.catalog.get_complement_position_id(state.leg_position_id)
+        if comp_pid is not None:
+            comp_state = self._books.get(comp_pid)
+            if comp_state is None or state.recv_ts_ns > comp_state.recv_ts_ns:
+                self.on_book_update(mirror_leg_book(book, comp_pid))
+
     def _apply_event_dict(self, event: dict[str, Any], recv_ts_ns: int, conn_id: str) -> None:
         exch_ms = self._extract_exchange_ts_ms(event)
         ev_type = str(event.get("event_type") or "").lower()
@@ -815,8 +930,7 @@ class ClobMarketListener:
                 recv_ts_ns=recv_ts_ns,
                 conn_id=conn_id,
             )
-            if self.on_book_update is not None:
-                self.on_book_update(state.to_leg_book())
+            self._emit_book_update(state)
             return
 
         # 2. Incremental price_changes array
@@ -838,8 +952,7 @@ class ClobMarketListener:
                     recv_ts_ns=recv_ts_ns,
                     conn_id=conn_id,
                 )
-                if self.on_book_update is not None:
-                    self.on_book_update(state.to_leg_book())
+                self._emit_book_update(state)
             return
 
         # 3. best_bid_ask event
@@ -857,8 +970,7 @@ class ClobMarketListener:
                 recv_ts_ns=recv_ts_ns,
                 conn_id=conn_id,
             )
-            if self.on_book_update is not None:
-                self.on_book_update(state.to_leg_book())
+            self._emit_book_update(state)
             return
 
         # 4. last_trade_price
