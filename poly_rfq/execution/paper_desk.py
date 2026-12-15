@@ -668,6 +668,7 @@ class StrategyTracker:
         latency_guard_ms: float = 0.0,
         enforce_deadline: bool | None = None,
         quote_ttl_s: float = 25.0,
+        pre_kickoff_cutoff_s: float = 0.0,
         pending_reserve_weight: float = 0.15,
         base_edge: float = 0.015,
         cross_game_base_edge: float | None = 0.0075,
@@ -690,6 +691,7 @@ class StrategyTracker:
             bool(enforce_deadline) if enforce_deadline is not None else (self.latency_guard_ns > 0)
         )
         self.quote_ttl_ns = int(quote_ttl_s * 1_000_000_000)
+        self.pre_kickoff_cutoff_ms = max(0, int(pre_kickoff_cutoff_s * 1000))
         self.pending_reserve_weight = float(pending_reserve_weight)
         self.base_edge = float(base_edge)
         self.cross_game_base_edge = (
@@ -875,10 +877,11 @@ class StrategyTracker:
                 self._record_reject("INVALID_OR_DUPLICATE_RFQ")
                 return {"accepted": False, "reason": "INVALID_OR_DUPLICATE_RFQ", "fair_p": 0.0}
 
-        # 1. Causal in-play / jump-velocity toxicity guard
+        # 1. Causal in-play / pre-kickoff / jump-velocity toxicity guard
         # Gamma's `live` flag lags kickoff, and `endDate` can sit +6h/+7d past start.
         # Block any explicitly live leg, any sports leg with unknown kickoff (end_ts_ms <= 0),
-        # or any sports leg whose kickoff occurs before our quote TTL expires.
+        # or any sports leg whose kickoff occurs before our quote TTL expires (or inside
+        # the configured `pre_kickoff_cutoff_s` pre-match stop-trading window).
         if self.reject_live_toxicity:
             now_ms = now_ns // 1_000_000
             ttl_ms = self.quote_ttl_ns // 1_000_000
@@ -892,6 +895,14 @@ class StrategyTracker:
             ):
                 self._record_reject("LIVE_IN_PLAY_TOXICITY")
                 return {"accepted": False, "reason": "LIVE_IN_PLAY_TOXICITY", "fair_p": 0.0}
+            if self.pre_kickoff_cutoff_ms > ttl_ms and any(
+                m.category == "sports"
+                and m.end_ts_ms > 0
+                and (now_ms + self.pre_kickoff_cutoff_ms) >= m.end_ts_ms
+                for m in legs_meta
+            ):
+                self._record_reject("PRE_KICKOFF_CUTOFF")
+                return {"accepted": False, "reason": "PRE_KICKOFF_CUTOFF", "fair_p": 0.0}
             max_j = max(trailing_jumps, default=0.0)
             if self.max_trailing_jump > 0.0 and max_j >= self.max_trailing_jump - 1e-12:
                 self._record_reject("FAST_JUMP_TOXICITY")

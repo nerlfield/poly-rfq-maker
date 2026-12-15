@@ -186,6 +186,7 @@ async def run_paper_desk(
     compact_check_s: float = 60.0,
     print_quotes: bool = False,
     test_reconnect_after_s: float = 0.0,
+    pre_kickoff_cutoff_min: float = 30.0,
     fresh: bool = False,
     settlement_dir: Path | None = None,
 ) -> None:
@@ -230,7 +231,9 @@ async def run_paper_desk(
 
     # Primary active strategy + 3 parallel shadow counterfactuals (for true live correlation sensitivity)
     # quote_ttl_s=25.0 matches real Polymarket 10-15s RFQ_TRADE confirmation latency.
+    # pre_kickoff_cutoff_s=1800.0 (30 min default) stops quoting sports legs in the final 30 minutes before kickoff.
     # Location-agnostic price-match rule: no artificial 50ms latency guard or Tokyo deadline penalty.
+    cutoff_s = max(0.0, float(pre_kickoff_cutoff_min) * 60.0)
     primary = StrategyTracker(
         "m7_default",
         mode="m7",
@@ -241,6 +244,7 @@ async def run_paper_desk(
         latency_guard_ms=0.0,
         enforce_deadline=False,
         quote_ttl_s=25.0,
+        pre_kickoff_cutoff_s=cutoff_s,
         is_primary=True,
     )
     shadow_naive = StrategyTracker(
@@ -253,6 +257,7 @@ async def run_paper_desk(
         latency_guard_ms=0.0,
         enforce_deadline=False,
         quote_ttl_s=25.0,
+        pre_kickoff_cutoff_s=cutoff_s,
     )
     shadow_lo = StrategyTracker(
         "m7_shock_-0.15",
@@ -264,6 +269,7 @@ async def run_paper_desk(
         latency_guard_ms=0.0,
         enforce_deadline=False,
         quote_ttl_s=25.0,
+        pre_kickoff_cutoff_s=cutoff_s,
     )
     shadow_hi = StrategyTracker(
         "m7_shock_+0.15",
@@ -275,6 +281,7 @@ async def run_paper_desk(
         latency_guard_ms=0.0,
         enforce_deadline=False,
         quote_ttl_s=25.0,
+        pre_kickoff_cutoff_s=cutoff_s,
     )
     shadows = [shadow_naive, shadow_lo, shadow_hi]
     all_trackers = [primary, *shadows]
@@ -1420,6 +1427,12 @@ def main() -> None:
         help="Verification-only: close RFQ WS once after N seconds to verify live reconnect recovery.",
     )
     parser.add_argument(
+        "--pre-kickoff-cutoff-min",
+        type=float,
+        default=30.0,
+        help="Stop quoting sports legs within N minutes of scheduled kickoff (default: 30).",
+    )
+    parser.add_argument(
         "--fresh",
         action="store_true",
         help="Ignore existing checkpoint/logs and start counters & fills fresh from $50,000.",
@@ -1449,6 +1462,7 @@ def main() -> None:
             compact_check_s=args.compact_check_s,
             print_quotes=args.print_quotes,
             test_reconnect_after_s=args.test_reconnect_after_s,
+            pre_kickoff_cutoff_min=args.pre_kickoff_cutoff_min,
             fresh=args.fresh,
         )
     )

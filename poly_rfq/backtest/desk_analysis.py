@@ -219,11 +219,11 @@ class EmpiricalDesk(AnalysisDesk):
         if self.reject_live_toxicity:
             now_ns = kwargs.get("now_ns") or request.recv_ts_ns
             now_ms = now_ns // 1_000_000
-            ttl_ms = self.quote_ttl_ns // 1_000_000
+            cutoff_ms = max(self.quote_ttl_ns // 1_000_000, self.pre_kickoff_cutoff_ms)
             for m in metas:
                 if m.is_live or (
                     m.category == "sports"
-                    and (m.end_ts_ms <= 0 or (now_ms + ttl_ms) >= m.end_ts_ms)
+                    and (m.end_ts_ms <= 0 or (now_ms + cutoff_ms) >= m.end_ts_ms)
                 ):
                     return super().evaluate_rfq(request, metas, probs, spreads, ranges, **kwargs)
             if self.max_trailing_jump > 0.0:

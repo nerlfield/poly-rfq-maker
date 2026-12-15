@@ -298,6 +298,23 @@ def test_strict_15s_stale_book_and_kickoff_ttl_and_unknown_kickoff_guards() -> N
     )
     assert trk_soon.rejects == {"LIVE_IN_PLAY_TOXICITY": 1}
 
+    # 4. Pre-kickoff 30-minute cutoff (live paper desk): 29m -> PRE_KICKOFF_CUTOFF, 31m -> quoted
+    m1_29m = replace(m1, end_ts_ms=(t0 // 1_000_000) + 29 * 60_000)
+    trk_29m = StrategyTracker("m7", is_primary=True, pre_kickoff_cutoff_s=1800.0)
+    replay_desk(
+        [(t0, m1_29m), (t0 + 1, m2), (t0 + 10, replace(b1_stale, recv_ts_ns=t0 + 10, observed_ts_ns=t0 + 10)), (t0 + 11, replace(b2_fresh, recv_ts_ns=t0 + 11, observed_ts_ns=t0 + 11)), (t0 + 100, _rfq("rfq-29m", t0 + 100))],
+        tracker=trk_29m,
+    )
+    assert trk_29m.rejects == {"PRE_KICKOFF_CUTOFF": 1}
+
+    m1_31m = replace(m1, end_ts_ms=(t0 // 1_000_000) + 31 * 60_000)
+    trk_31m = StrategyTracker("m7", is_primary=True, pre_kickoff_cutoff_s=1800.0)
+    replay_desk(
+        [(t0, m1_31m), (t0 + 1, m2), (t0 + 10, replace(b1_stale, recv_ts_ns=t0 + 10, observed_ts_ns=t0 + 10)), (t0 + 11, replace(b2_fresh, recv_ts_ns=t0 + 11, observed_ts_ns=t0 + 11)), (t0 + 100, _rfq("rfq-31m", t0 + 100))],
+        tracker=trk_31m,
+    )
+    assert trk_31m.counts["quoted"] == 1
+
 
 def test_parse_gamma_market_legs_causal_kickoff_esports_and_tennis() -> None:
     from poly_rfq.feeds.catalog import parse_gamma_market_legs
