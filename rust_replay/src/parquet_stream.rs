@@ -1,4 +1,4 @@
-use crate::types::{DeskEvent, LegBook, RawLegMeta, RfqRequest, RfqTrade, Settlement};
+use crate::types::{DeskEvent, FeedGap, LegBook, RawLegMeta, RfqRequest, RfqTrade, Settlement};
 use arrow::array::{Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
@@ -15,14 +15,16 @@ use std::vec::IntoIter;
 enum TableKind {
     Settlements = 0,
     LegMetadata = 1,
-    LegSnapshots = 2,
-    RfqRequests = 3,
-    RfqTrades = 4,
+    FeedGaps = 2,
+    LegSnapshots = 3,
+    RfqRequests = 4,
+    RfqTrades = 5,
 }
 
 impl TableKind {
     fn dir_name(self) -> &'static str {
         match self {
+            TableKind::FeedGaps => "feed_gaps",
             TableKind::Settlements => "settlements",
             TableKind::LegMetadata => "leg_metadata",
             TableKind::LegSnapshots => "leg_snapshots",
@@ -33,6 +35,7 @@ impl TableKind {
 
     fn needed_cols(self) -> &'static [&'static str] {
         match self {
+            TableKind::FeedGaps => &["recv_ts_ns", "kind", "leg_position_ids_json"],
             TableKind::Settlements => &[
                 "recv_ts_ns",
                 "condition_id",
@@ -67,6 +70,7 @@ impl TableKind {
             TableKind::LegSnapshots => &[
                 "recv_ts_ns",
                 "write_ts_ns",
+                "ws_verified_ns",
                 "trigger",
                 "leg_position_id",
                 "best_bid",
@@ -88,6 +92,9 @@ impl TableKind {
                 "size_unit",
                 "requested_value_e6",
                 "submission_deadline_ms",
+                "observed_jump_3m",
+                "jump_history_complete",
+                "ws_healthy",
             ],
             TableKind::RfqTrades => &[
                 "recv_ts_ns",
@@ -295,6 +302,20 @@ fn load_part(
         }
         let c_recv = i64_col(&batch, "recv_ts_ns").expect("recv_ts_ns");
         match kind {
+            TableKind::FeedGaps => {
+                let kind = str_col(&batch, "kind");
+                let positions = str_col(&batch, "leg_position_ids_json");
+                for i in 0..n {
+                    let pids: Vec<String> = serde_json::from_str(val_str(positions, i)).expect("gap positions");
+                    let gap = match val_str(kind, i) {
+                        "rfq" if pids.is_empty() => FeedGap::Rfq,
+                        "session" if pids.is_empty() => FeedGap::Session,
+                        "book" if !pids.is_empty() => FeedGap::Book(pids),
+                        _ => panic!("Invalid feed gap in {:?}", path),
+                    };
+                    rows.push((c_recv.value(i), priority, DeskEvent::FeedGap(gap)));
+                }
+            }
             TableKind::RfqRequests => {
                 let c_rid = str_col(&batch, "rfq_id");
                 let c_req_pub = str_col(&batch, "requestor_public_id");
@@ -305,10 +326,22 @@ fn load_part(
                 let c_unit = str_col(&batch, "size_unit");
                 let c_val = i64_col(&batch, "requested_value_e6");
                 let c_dl = i64_col(&batch, "submission_deadline_ms");
+                let c_jump = f64_col(&batch, "observed_jump_3m");
+                let c_health = bool_col(&batch, "ws_healthy");
+                let c_complete = bool_col(&batch, "jump_history_complete");
                 rows.reserve(n);
                 for i in 0..n {
                     let recv = c_recv.value(i);
+                    let observed_jump_3m = opt_f64(c_jump, i);
+                    let jump_history_complete = c_complete.filter(|a| !a.is_null(i)).map(|a| a.value(i));
+                    assert_eq!(observed_jump_3m.is_some(), jump_history_complete.is_some());
+                    if let Some(jump) = observed_jump_3m {
+                        assert!((0.0..=1.0).contains(&jump), "Invalid observed jump");
+                    }
                     let req = RfqRequest {
+                        observed_jump_3m,
+                        jump_history_complete,
+                        ws_healthy: c_health.filter(|a| !a.is_null(i)).map(|a| a.value(i)),
                         rfq_id: val_str(c_rid, i).to_string(),
                         requestor_public_id: val_str(c_req_pub, i).to_string(),
                         condition_id: val_str(c_cond, i).to_string(),
@@ -325,6 +358,7 @@ fn load_part(
             }
             TableKind::LegSnapshots => {
                 let c_w = i64_col(&batch, "write_ts_ns").expect("write_ts_ns");
+                let c_ws = i64_col(&batch, "ws_verified_ns");
                 let c_trig = str_col(&batch, "trigger");
                 let c_pid = str_col(&batch, "leg_position_id");
                 let c_bid = f64_col(&batch, "best_bid");
@@ -340,7 +374,7 @@ fn load_part(
                     let write_ts = if c_w.is_null(i) { 0 } else { c_w.value(i) };
                     assert!(write_ts > 0, "Missing snapshot observation time in {:?}", path);
                     let av = recv.max(write_ts);
-                    let rank = if val_str(c_trig, i) == "rfq_trade" { 5 } else { priority };
+                    let rank = if val_str(c_trig, i) == "rfq_trade" { 6 } else { priority };
                     let book = LegBook {
                         leg_position_id: val_str(c_pid, i).to_string(),
                         best_bid: opt_f64(c_bid, i),
@@ -352,6 +386,11 @@ fn load_part(
                         ask_depth_100: opt_f64(c_ad, i).unwrap_or(0.0),
                         recv_ts_ns: recv,
                         observed_ts_ns: 0,
+                        ws_verified_ns: c_ws.filter(|a| !a.is_null(i)).map(|a| {
+                            let proof = a.value(i);
+                            assert!(proof == 0 || proof == write_ts, "Invalid WS verification clock");
+                            proof
+                        }),
                         ver: 0,
                     };
                     rows.push((av, rank, DeskEvent::LegBook(book)));
@@ -532,6 +571,7 @@ impl DeskEventStream {
         let kinds = [
             TableKind::Settlements,
             TableKind::LegMetadata,
+            TableKind::FeedGaps,
             TableKind::LegSnapshots,
             TableKind::RfqRequests,
             TableKind::RfqTrades,

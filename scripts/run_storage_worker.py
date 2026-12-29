@@ -9,6 +9,7 @@ as `.partial`, and pauses gracefully if free disk space drops below `min_free_gi
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import resource
@@ -51,6 +52,14 @@ def main() -> None:
         action="store_true",
         help="Also compact active current-bucket files (use only when writers are stopped).",
     )
+    parser.add_argument(
+        "--journal", type=Path, help="V2 journal directory instead of legacy JSONL compaction"
+    )
+    parser.add_argument(
+        "--retire-after-seconds",
+        type=float,
+        help="V2 only: remove verified hot segments after this grace period and all consumer acknowledgements",
+    )
     parser.add_argument("--log-level", default="INFO", help="Logging level.")
     args = parser.parse_args()
 
@@ -65,14 +74,27 @@ def main() -> None:
     cfg = load_config(args.config)
     data_dir = args.data_dir or cfg.storage.data_dir
 
-    worker = ParquetCompactionWorker(
-        data_dir=data_dir,
-        rotate_minutes=cfg.storage.rotate_minutes,
-        batch_rows=cfg.storage.batch_rows,
-        zstd_level=cfg.storage.zstd_level,
-        min_free_gib=cfg.storage.min_free_gib,
-        close_grace_seconds=cfg.storage.close_grace_seconds,
-    )
+    if args.journal is None and args.retire_after_seconds is not None:
+        parser.error("--retire-after-seconds requires --journal")
+    if args.journal is not None and (args.include_current or args.data_dir):
+        parser.error("--data-dir and --include-current are legacy-only")
+    if args.journal:
+        from poly_rfq.storage.capture_worker import ArchiveWorker
+
+        worker = ArchiveWorker(
+            args.journal,
+            min_free_gib=cfg.storage.min_free_gib,
+            retire_after_s=args.retire_after_seconds,
+        )
+    else:
+        worker = ParquetCompactionWorker(
+            data_dir=data_dir,
+            rotate_minutes=cfg.storage.rotate_minutes,
+            batch_rows=cfg.storage.batch_rows,
+            zstd_level=cfg.storage.zstd_level,
+            min_free_gib=cfg.storage.min_free_gib,
+            close_grace_seconds=cfg.storage.close_grace_seconds,
+        )
 
     stop_requested = False
 
@@ -83,6 +105,15 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
+
+    if args.journal:
+        while not stop_requested:
+            report = worker.run_once()
+            print(json.dumps(report), flush=True)
+            if args.once:
+                break
+            time.sleep(max(0.1, cfg.storage.worker_poll_interval_s))
+        return
 
     log.info(
         "Parquet worker started: data_dir=%s rotate=%dm batch=%d zstd=%d min_free=%.1fGiB",

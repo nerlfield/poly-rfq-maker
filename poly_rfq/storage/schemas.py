@@ -20,6 +20,11 @@ RAW_MESSAGES_SCHEMA = pa.schema(
     ]
 )
 
+FEED_GAPS_SCHEMA = pa.schema([
+    ("recv_ts_ns", pa.int64()), ("session_id", pa.string()), ("kind", pa.string()),
+    ("reason", pa.string()), ("leg_position_ids_json", pa.string()),
+])
+
 RFQ_REQUESTS_SCHEMA = pa.schema(
     [
         ("rfq_id", pa.string()),
@@ -33,6 +38,9 @@ RFQ_REQUESTS_SCHEMA = pa.schema(
         ("size_unit", pa.string()),
         ("requested_value_e6", pa.int64()),
         ("n_legs", pa.int32()),
+        ("observed_jump_3m", pa.float64()),
+        ("jump_history_complete", pa.bool_()),
+        ("ws_healthy", pa.bool_()),
         ("submission_deadline_ms", pa.int64()),
         ("exchange_ts_ms", pa.int64()),
         ("recv_ts_ns", pa.int64()),
@@ -103,6 +111,7 @@ LEG_SNAPSHOTS_SCHEMA = pa.schema(
         ("last_trade_price", pa.float64()),
         ("tick_size", pa.float64()),
         ("book_age_ms", pa.float64()),
+        ("ws_verified_ns", pa.int64()),
         ("trigger", pa.string()),
         ("exchange_ts_ms", pa.int64()),
         ("recv_ts_ns", pa.int64()),
@@ -225,6 +234,7 @@ PROBE_QUOTES_SCHEMA = pa.schema(
 
 TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "raw_messages": RAW_MESSAGES_SCHEMA,
+    "feed_gaps": FEED_GAPS_SCHEMA,
     "rfq_requests": RFQ_REQUESTS_SCHEMA,
     "rfq_legs": RFQ_LEGS_SCHEMA,
     "leg_metadata": LEG_METADATA_SCHEMA,
@@ -240,10 +250,11 @@ TABLE_SCHEMAS: dict[str, pa.Schema] = {
 # Keep-first vs keep-last is controlled by DEDUP_KEEP_LAST.
 DEDUP_KEYS: dict[str, tuple[str, ...]] = {
     "raw_messages": ("stream", "conn_id", "recv_ts_ns", "msg_type", "payload_json"),
+    "feed_gaps": ("session_id", "recv_ts_ns", "kind", "leg_position_ids_json"),
     "rfq_requests": ("rfq_id",),
     "rfq_legs": ("rfq_id", "leg_idx"),
     "leg_metadata": ("leg_position_id",),
-    "leg_snapshots": ("leg_position_id", "recv_ts_ns", "trigger"),
+    "leg_snapshots": ("leg_position_id", "recv_ts_ns", "trigger", "ws_verified_ns"),
     "rfq_trades": ("rfq_id",),
     "quote_lifecycle": ("rfq_id", "quote_id", "revision", "stage", "ts_ns"),
     "executions": ("rfq_id", "quote_id", "status", "ts_ns"),

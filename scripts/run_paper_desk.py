@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Live Paper-Trading Desk Runner (M7 4D Physics + $50k Risk + Hourly Parquet + 30m Reports + Web UI).
 
+Use --journal CAPTURE --data-dir EXPERIMENT for the independent, credential-free
+S0-H60 paper consumer (docs/journal_paper_desk.md). All descriptions below
+refer to the older, independently connected mode, not --journal.
+
 Runs cleanly alongside existing `data/live` listeners into its own isolated `--data-dir` (default: `data/paper_live`):
   1. Listens to live Polymarket Combos RFQ WS & sharded CLOB Market WS (auto-reconnecting safely).
   2. Prices every non-bot RFQ with M7 4D Latent-Score Physics + causal live/jump toxicity guard +
@@ -31,7 +35,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import psutil
 import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,10 +56,11 @@ from poly_rfq.execution.paper_desk import (
 from poly_rfq.execution.rate_limit import build_requester_bot_filter
 from poly_rfq.feeds.catalog import CatalogClient, MarketCatalog
 from poly_rfq.feeds.clob_ws import ClobMarketListener
+from poly_rfq.feeds.health import FeedHealth, ProcessCPU, fresh_book
+from poly_rfq.feeds.recovery import ContinuousJumps
 from poly_rfq.feeds.rfq_ws import CombosRFQListener, FatalAuthError
 from poly_rfq.fixed_point import e6_to_float, multiplicative_settlement
-from poly_rfq.pricing.correlation import CorrelationEstimator
-from poly_rfq.pricing.leg_fair import bounded_book_mid, estimate_leg_fair
+from poly_rfq.pricing.leg_fair import estimate_leg_fair
 from poly_rfq.pricing.physics import Soccer4DCalibrator, extract_match_key, parse_sport_from_meta
 from poly_rfq.types import LegBook, LegMeta, RFQRequest, RFQTrade, Settlement
 
@@ -174,6 +178,28 @@ def _recover_outcomes(
     return known
 
 
+def _guard_profile(data_path: Path, guarded_s0: bool, cutoff_min: float, fresh: bool) -> dict:
+    """Fail closed across strategy changes, including legacy directories without a marker."""
+    marker = data_path / "guarded-s0.json"
+    if not guarded_s0:
+        if marker.exists():
+            raise ValueError("Guarded S0 directory; select --guarded-s0 or a separate --data-dir")
+        return dict(max_trailing_jump=0.0, pre_kickoff_cutoff_s=max(0.0, cutoff_min*60.0))
+    if cutoff_min != 30.0:
+        raise ValueError("Guarded S0 requires a 30-minute expiry buffer")
+    guards = dict(max_trailing_jump=0.04, expiry_buffer_s=1800.0)
+    expected = dict(profile="m7_s0_continuous_v1", history_s=180, quote_ttl_s=25, **guards)
+    if marker.exists():
+        if fresh or json.loads(marker.read_text()) != expected:
+            raise ValueError("Profile mismatch or fresh run: choose an empty --data-dir")
+    else:
+        if any(data_path.iterdir()):
+            raise ValueError("Guarded S0 requires an empty --data-dir, not an existing legacy ledger")
+        with marker.open("x", encoding="utf-8") as out:
+            json.dump(expected, out, sort_keys=True)
+    return guards
+
+
 async def run_paper_desk(
     cfg: AppConfig,
     *,
@@ -187,6 +213,7 @@ async def run_paper_desk(
     print_quotes: bool = False,
     test_reconnect_after_s: float = 0.0,
     pre_kickoff_cutoff_min: float = 30.0,
+    guarded_s0: bool = False,
     fresh: bool = False,
     settlement_dir: Path | None = None,
 ) -> None:
@@ -199,6 +226,18 @@ async def run_paper_desk(
 
     data_path = Path(data_dir)
     data_path.mkdir(parents=True, exist_ok=True)
+    # A change of eligibility must never inherit a pre-H60 portfolio.
+    marker = data_path / "quote-policy.json"
+    policy = {"policy": "h60-v1", "guarded_s0": guarded_s0, "cutoff_min": pre_kickoff_cutoff_min}
+    if marker.exists():
+        if json.loads(marker.read_text()) != policy:
+            raise ValueError("Quote policy mismatch; use an empty --data-dir")
+    elif any(data_path.iterdir()):
+        raise ValueError("H60 requires an empty --data-dir, not an older paper portfolio")
+    guards = _guard_profile(data_path, guarded_s0, pre_kickoff_cutoff_min, fresh)
+    if not marker.exists():
+        with marker.open("x", encoding="utf-8") as out:
+            json.dump(policy, out, sort_keys=True)
     state_dir = data_path / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -223,67 +262,24 @@ async def run_paper_desk(
     sink = AsyncHourlyLogSink(logger, max_queue=20_000)
     report_engine = ReportEngine(data_path)
     catalog = MarketCatalog(max_legs=250_000)
-    corr_est = CorrelationEstimator(cfg.correlation, cfg.pricing)
-    corr_est._max_legs_tracked = 60_000
+    jumps = ContinuousJumps()
     calibrator = Soccer4DCalibrator(bucket_seconds=120)
-    proc = psutil.Process(os.getpid())
-    proc.cpu_percent(interval=None)
+    proc = ProcessCPU()
 
-    # Primary active strategy + 3 parallel shadow counterfactuals (for true live correlation sensitivity)
-    # quote_ttl_s=25.0 matches real Polymarket 10-15s RFQ_TRADE confirmation latency.
-    # pre_kickoff_cutoff_s=1800.0 (30 min default) stops quoting sports legs in the final 30 minutes before kickoff.
-    # Location-agnostic price-match rule: no artificial 50ms latency guard or Tokyo deadline penalty.
-    cutoff_s = max(0.0, float(pre_kickoff_cutoff_min) * 60.0)
+    # All four trackers see identical admission settings, independent portfolios.
+    options = dict(
+        reject_live_toxicity=True, latency_guard_ms=0.0, enforce_deadline=False,
+        quote_ttl_s=25.0, require_ws_health=True, **guards,
+    )
     primary = StrategyTracker(
-        "m7_default",
-        mode="m7",
-        corr_shock=0.0,
-        reject_unmodeled_se=True,
-        reject_live_toxicity=True,
-        max_trailing_jump=0.0,
-        latency_guard_ms=0.0,
-        enforce_deadline=False,
-        quote_ttl_s=25.0,
-        pre_kickoff_cutoff_s=cutoff_s,
-        is_primary=True,
+        "m7_s0_continuous_v1" if guarded_s0 else "m7_default", mode="m7", is_primary=True, **options,
     )
-    shadow_naive = StrategyTracker(
-        "naive_rho0",
-        mode="naive",
-        corr_shock=0.0,
-        reject_unmodeled_se=False,
-        reject_live_toxicity=True,
-        max_trailing_jump=0.0,
-        latency_guard_ms=0.0,
-        enforce_deadline=False,
-        quote_ttl_s=25.0,
-        pre_kickoff_cutoff_s=cutoff_s,
-    )
-    shadow_lo = StrategyTracker(
-        "m7_shock_-0.15",
-        mode="m7",
-        corr_shock=-0.15,
-        reject_unmodeled_se=True,
-        reject_live_toxicity=True,
-        max_trailing_jump=0.0,
-        latency_guard_ms=0.0,
-        enforce_deadline=False,
-        quote_ttl_s=25.0,
-        pre_kickoff_cutoff_s=cutoff_s,
-    )
-    shadow_hi = StrategyTracker(
-        "m7_shock_+0.15",
-        mode="m7",
-        corr_shock=+0.15,
-        reject_unmodeled_se=True,
-        reject_live_toxicity=True,
-        max_trailing_jump=0.0,
-        latency_guard_ms=0.0,
-        enforce_deadline=False,
-        quote_ttl_s=25.0,
-        pre_kickoff_cutoff_s=cutoff_s,
-    )
-    shadows = [shadow_naive, shadow_lo, shadow_hi]
+    shadows = [
+        StrategyTracker("naive_rho0", mode="naive", reject_unmodeled_se=False, **options),
+        StrategyTracker("m7_shock_-0.15", mode="m7", corr_shock=-0.15, **options),
+        StrategyTracker("m7_shock_+0.15", mode="m7", corr_shock=+0.15, **options),
+    ]
+    shadow_naive, shadow_lo, shadow_hi = shadows
     all_trackers = [primary, *shadows]
     shadow_calibrators = {sh.name: Soccer4DCalibrator(bucket_seconds=120) for sh in shadows}
 
@@ -462,10 +458,16 @@ async def run_paper_desk(
     )
 
     # --- CLOB WS Callbacks (live orderbook updates -> 3m jump tracker!) ---
-    def on_book_update(book: LegBook) -> None:
-        mid = bounded_book_mid(book)
-        if mid is not None:
-            corr_est.update_leg_price(book.leg_position_id, mid, book.recv_ts_ns or time.time_ns())
+    def on_book_gap(positions: tuple[str, ...], now_ns: int, reason: str) -> None:
+        jumps.invalidate(positions)
+        metas = [catalog.get_leg(pid) for pid in positions]
+        matches = {extract_match_key(m) for m in metas if m is not None}
+        for cal in (calibrator, mark_calibrator, *shadow_calibrators.values()):
+            cal.invalidate(None if None in metas else matches)
+
+    def on_rfq_gap(now_ns: int) -> None:
+        marked = [tracker.mark_confirmation_gap(now_ns) for tracker in all_trackers]
+        health.record("confirmation_gap", pending_primary=marked[0], pending_shadows=sum(marked[1:]))
 
     def on_clob_market_resolved(cond_id: str, event: dict[str, Any], recv_ts_ns: int) -> None:
         sink.write(
@@ -482,11 +484,14 @@ async def run_paper_desk(
         )
         catalog_client.record_clob_market_resolved(event, recv_ts_ns)
 
+    health = FeedHealth(session_id)
     clob_listener = ClobMarketListener(
         cfg.feeds,
         catalog,
+        health=health,
         on_raw_message=None,
-        on_book_update=on_book_update,
+        on_book_update=jumps.update,
+        on_book_gap=on_book_gap,
         on_market_resolved=on_clob_market_resolved,
     )
     clob_listener_ref.append(clob_listener)
@@ -505,8 +510,7 @@ async def run_paper_desk(
             )
         )
         for i in range(0, len(uniq_pids), 40):
-            with contextlib.suppress(asyncio.QueueFull):
-                resolve_queue.put_nowait(tuple(uniq_pids[i : i + 40]))
+            health.resolve(resolve_queue, tuple(uniq_pids[i : i + 40]))
     subscribed_matches: deque[str] = deque(maxlen=1500)
     subscribed_matches_set: set[str] = set()
 
@@ -530,12 +534,18 @@ async def run_paper_desk(
         if pids:
             clob_listener.request_subscribe_position_ids(pids)
 
-    def _build_leg_books_for_matches(metas: list[LegMeta]) -> dict[str, LegBook | None]:
+    def _build_leg_books_for_matches(metas: list[LegMeta], now_ns: int | None = None) -> dict[str, LegBook | None]:
         """Fetch live CLOB books for combo legs; only load sibling match books for same-game soccer combos!"""
+        def lookup(pid: str) -> LegBook | None:
+            # Portfolio marks have no corresponding RFQ; do not revoke open positions.
+            if now_ns is None:
+                return clob_listener.get_leg_book(pid)
+            return clob_listener.quote_book(pid, now_ns)[1]
+
         out: dict[str, LegBook | None] = {}
         mk_counts: dict[str, int] = {}
         for m in metas:
-            out[m.leg_position_id] = clob_listener.get_leg_book(m.leg_position_id)
+            out[m.leg_position_id] = lookup(m.leg_position_id)
             mk = extract_match_key(m)
             mk_counts[mk] = mk_counts.get(mk, 0) + 1
 
@@ -546,7 +556,7 @@ async def run_paper_desk(
                 mk_counts[mk] = 0  # fetch once per match_key
                 for sib in catalog.get_legs_for_match(mk):
                     if sib.leg_position_id not in out:
-                        out[sib.leg_position_id] = clob_listener.get_leg_book(sib.leg_position_id)
+                        out[sib.leg_position_id] = lookup(sib.leg_position_id)
         return out
 
     # --- Raw RFQ WS Archival (lifecycle/trade/error frames; RFQ_REQUEST already stored cleanly in rfq_decisions) ---
@@ -605,13 +615,13 @@ async def run_paper_desk(
                 _subscribe_sibling_match_legs(m)
 
         if missing_pids:
-            with contextlib.suppress(asyncio.QueueFull):
-                resolve_queue.put_nowait(tuple(missing_pids))
+            health.resolve(resolve_queue, tuple(missing_pids))
 
         legs_summary = _short_leg_summary(metas_opt, req.leg_position_ids)
 
         # Pre-check 1: All legs must have resolved metadata
         if missing_pids or any(m is None for m in metas_opt):
+            health.request(req.submission_deadline_ms, now_ns, False)
             res_p = primary.record_precheck_reject("MISSING_LEG_META", now_ns=now_ns)
             for sh in shadows:
                 sh.record_precheck_reject("MISSING_LEG_META", now_ns=now_ns)
@@ -621,7 +631,15 @@ async def run_paper_desk(
             return
 
         metas = [m for m in metas_opt if m is not None]
-        leg_books_map = _build_leg_books_for_matches(metas)
+        leg_books_map = _build_leg_books_for_matches(metas, now_ns)
+        req.ws_healthy = bool(metas) and all(
+            leg_books_map[pid] and leg_books_map[pid].ws_verified_ns == now_ns
+            for pid in req.leg_position_ids
+        )
+        health.request(
+            req.submission_deadline_ms, now_ns,
+            bool(metas) and all(fresh_book(leg_books_map.get(pid), now_ns) for pid in req.leg_position_ids),
+        )
 
         # Pre-check 2: Estimate per-leg fair probability & trailing 3m jump range
         leg_probs: list[float] = []
@@ -629,11 +647,16 @@ async def run_paper_desk(
         trailing_jumps: list[float] = []
         leg_snap_rows: list[dict[str, Any]] = []
         precheck_reject: str | None = None
+        req.jump_history_complete = True
 
         for m in metas:
             book = leg_books_map.get(m.leg_position_id)
-            jump_3m = corr_est.recent_range_abs(m.leg_position_id, now_ns, window_s=cfg.pricing.trailing_jump_window_s)
+            jump_3m, complete = jumps.read(m.leg_position_id, now_ns)
+            req.jump_history_complete &= complete
             est = estimate_leg_fair(book, m, now_ns, cfg.pricing, recent_jump_abs=jump_3m)
+            reject = est.reject_reason
+            if book is not None and book.ws_verified_ns != now_ns:
+                reject = "UNHEALTHY_LEG_WS"
             leg_snap_rows.append(
                 {
                     "pid": m.leg_position_id,
@@ -648,11 +671,14 @@ async def run_paper_desk(
                     "spread": round(est.spread, 5) if est.is_valid else None,
                     "age_ms": round(est.book_age_ms, 1) if np.isfinite(est.book_age_ms) else None,
                     "jump_3m": round(jump_3m, 4),
-                    "reject": est.reject_reason,
+                    "jump_history_complete": complete,
+                    "ws_source": book.conn_id if book else None,
+                    "ws_verified_ns": book.ws_verified_ns if book else None,
+                    "reject": reject,
                 }
             )
-            if not est.is_valid and precheck_reject is None:
-                precheck_reject = est.reject_reason
+            if (not est.is_valid or reject == "UNHEALTHY_LEG_WS") and precheck_reject is None:
+                precheck_reject = reject
             leg_probs.append(est.fair_prob)
             leg_spreads.append(est.spread)
             trailing_jumps.append(jump_3m)
@@ -822,8 +848,7 @@ async def run_paper_desk(
                     {"pid": pid, "bid": b.best_bid, "ask": b.best_ask, "vwap100": b.vwap_mid_100}
                 )
         if missing_pids:
-            with contextlib.suppress(asyncio.QueueFull):
-                resolve_queue.put_nowait(tuple(missing_pids))
+            health.resolve(resolve_queue, tuple(missing_pids))
 
         p_fill = primary.on_rfq_trade(tr, now_ns=now_ns)
         sh_fills = {}
@@ -910,8 +935,10 @@ async def run_paper_desk(
         creds,
         session_id=session_id,
         on_rfq_request=on_rfq_request,
+        on_gap=on_rfq_gap,
         on_rfq_trade=on_rfq_trade,
         on_raw_message=on_raw_rfq,
+        health=health,
         bot_filter=bot_filter,
     )
 
@@ -944,14 +971,15 @@ async def run_paper_desk(
             "clob_shards": clob_listener.active_shard_count,
             "clob_subs": clob_listener.subscribed_token_count,
             "clob_books": clob_listener.tracked_book_count,
-            "clob_stale": clob_listener.count_stale_legs(now_ns, stale_ms=15_000.0),
+            "clob_stale": clob_listener.count_stale_legs(now_ns, stale_ms=cfg.pricing.max_leg_stale_ms_default),
             "clob_frames": clob_listener.frames_received,
             "clob_reconnects": clob_listener.reconnects,
             "catalog_legs": len(catalog),
             "eval_p50_ms": round(p50, 3),
             "eval_p95_ms": round(p95, 3),
             "eval_p99_ms": round(p99, 3),
-            "cpu_pct": round(proc.cpu_percent(interval=None), 1),
+            **sink.queue_metrics(),
+            "cpu_pct": proc.sample(),
             "ram_mb": round(_rss_mb(), 1),
             "disk_free_gib": round(logger.check_free_gib(force=False), 2),
             "disk_paused": logger.paused_low_disk,
@@ -1341,6 +1369,22 @@ async def run_paper_desk(
             await asyncio.sleep(duration_s)
             _request_stop()
 
+    def health_counters() -> dict[str, Any]:
+        return {
+            **sink.queue_metrics(), "disk_drops": logger.records_dropped_low_disk,
+            "book_invalidations": clob_listener.book_invalidations,
+            "ignored_before_snapshot": clob_listener.ignored_before_snapshot,
+            "rss_mb": round(_rss_mb(), 1), "resolve_depth": resolve_queue.qsize(),
+            "rfq_reconnects": rfq_listener.reconnects, "clob_reconnects": clob_listener.reconnects,
+            "rfq_trades": rfq_listener.trades_received, "clob_frames": clob_listener.frames_received,
+            "clob_shards": clob_listener.active_shard_count, "bot_dropped": rfq_listener.rfq_dropped_bot,
+        }
+
+    monitor_stop = asyncio.Event()
+    monitor_path = Path(data_dir) / "diagnostics" / f"{session_id}.jsonl"
+    monitor = asyncio.create_task(
+        health.monitor(monitor_stop, monitor_path, cfg.feeds, health_counters), name="feed-health"
+    )
     tasks = [
         asyncio.create_task(rfq_listener.run(), name="rfq-ws"),
         asyncio.create_task(clob_listener.run(), name="clob-ws"),
@@ -1380,6 +1424,8 @@ async def run_paper_desk(
         await desk_server.stop()
         await catalog_client.close()
         sink.close()
+        monitor_stop.set()
+        await monitor
         log.info("Paper Desk stopped cleanly.")
 
 
@@ -1387,9 +1433,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Polymarket Combos Live Paper Desk (M7 4D Physics + Hourly Parquet + 30m Reports + Web UI)."
     )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        help="H60 v2 capture root. No sockets or credentials; follow until stopped or sealed.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--through-seq",
+        type=int,
+        help="Journal only: replay through this committed sequence and exit.",
+    )
+    mode.add_argument(
+        "--once", action="store_true", help="Journal only: replay to the current head and exit."
+    )
     parser.add_argument("--config", default="config/default.toml", help="TOML config path.")
     parser.add_argument("--env", default=".env", help="Path to .env credentials file.")
-    parser.add_argument("--data-dir", default="data/paper_live", help="Isolated paper desk data directory.")
+    parser.add_argument(
+        "--data-dir", default="data/paper_live", help="Isolated paper desk data directory."
+    )
     parser.add_argument(
         "--settlement-dir",
         type=Path,
@@ -1427,6 +1489,11 @@ def main() -> None:
         help="Verification-only: close RFQ WS once after N seconds to verify live reconnect recovery.",
     )
     parser.add_argument(
+        "--guarded-s0",
+        action="store_true",
+        help="Guarded S0: 4-cent jump over 180s continuous history and 30m expiry buffer. Use an isolated data directory.",
+    )
+    parser.add_argument(
         "--pre-kickoff-cutoff-min",
         type=float,
         default=30.0,
@@ -1439,6 +1506,23 @@ def main() -> None:
     )
     parser.add_argument("--log-level", default="INFO", help="Logging level.")
     args = parser.parse_args()
+    if args.journal is not None:
+        from poly_rfq.execution.journal_runner import launch
+
+        if Path(args.data_dir).resolve() == Path("data/paper_live").resolve():
+            parser.error("Journal requires an isolated --data-dir")
+        if any(
+            getattr(args, key) != parser.get_default(key)
+            for key in vars(args)
+            if key not in {"data_dir", "journal", "through_seq", "once", "duration_seconds"}
+        ):
+            parser.error('Journal uses the versioned S0-H60 policy; legacy settings cannot be combined with --journal')
+        launch(args.journal,Path(args.data_dir),once=args.once,through=args.through_seq,duration_s=args.duration_seconds)
+        return
+    if args.once or args.through_seq is not None:
+        parser.error('--once and --through-seq require --journal')
+    if args.guarded_s0 and Path(args.data_dir).resolve() == Path("data/paper_live").resolve():
+        parser.error("--guarded-s0 requires an isolated --data-dir")
 
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
@@ -1464,6 +1548,7 @@ def main() -> None:
             test_reconnect_after_s=args.test_reconnect_after_s,
             pre_kickoff_cutoff_min=args.pre_kickoff_cutoff_min,
             fresh=args.fresh,
+            guarded_s0=args.guarded_s0,
         )
     )
 

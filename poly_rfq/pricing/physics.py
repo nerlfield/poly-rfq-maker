@@ -30,6 +30,7 @@ from scipy.special import gammaln, ndtr, ndtri
 from scipy.stats import beta as beta_dist
 from scipy.stats import multivariate_normal
 
+from poly_rfq.config import DESK_BOOK_AGE_MS, LEGACY_BOOK_AGE_MS
 from poly_rfq.pricing.leg_fair import bounded_book_mid
 from poly_rfq.types import LegBook, LegMeta
 
@@ -601,6 +602,15 @@ class Soccer4DCalibrator:
         self.max_entries = max(16, max_entries)
         self._cache: OrderedDict[tuple[str, int], tuple[int, Soccer4DModel | None]] = OrderedDict()
 
+    def invalidate(self, matches: set[str] | None = None) -> None:
+        """Invalidate fitted AND negative entries; missing siblings may change the fit."""
+        if matches is None:
+            self._cache.clear()
+        elif matches:
+            for key in list(self._cache):
+                if key[0] in matches:
+                    self._cache.pop(key)
+
     def get_or_fit(
         self,
         match_key: str,
@@ -608,11 +618,19 @@ class Soccer4DCalibrator:
         candidate_legs: Sequence[LegMeta],
         leg_books: Mapping[str, LegBook | None],
         *,
-        max_stale_ms: float = 15_000.0,
+        max_stale_ms: float | None = None,
     ) -> Soccer4DModel | None:
         bucket = now_ns // self.bucket_ns if now_ns > 0 else 0
+        # New captures require proof at *this* request, including calibration
+        # siblings. A cached fit must not reintroduce a now-unhealthy source.
+        checked = any(
+            (b := leg_books.get(m.leg_position_id)) is not None and b.ws_verified_ns is not None
+            for m in candidate_legs
+        )
+        if max_stale_ms is None:
+            max_stale_ms = DESK_BOOK_AGE_MS if checked else LEGACY_BOOK_AGE_MS
         key = (match_key, bucket)
-        cached = self._cache.get(key)
+        cached = None if checked else self._cache.get(key)
         if cached is not None and cached[0] <= now_ns:
             self._cache.move_to_end(key)
             return cached[1]
@@ -622,6 +640,8 @@ class Soccer4DCalibrator:
         for meta in candidate_legs:
             book = leg_books.get(meta.leg_position_id)
             if book is None or book.recv_ts_ns <= 0:
+                continue
+            if checked and book.ws_verified_ns != now_ns:
                 continue
             if now_ns > 0 and (
                 book.observed_ts_ns > now_ns or not 0 <= now_ns - book.recv_ts_ns <= max_stale_ms * 1e6
@@ -639,7 +659,7 @@ class Soccer4DCalibrator:
             prob_list.append(float(p))
 
         model = fit_soccer_4d_from_quotes(parsed_list, prob_list) if len(parsed_list) >= 2 else None
-        if cached is None:
+        if cached is None and not checked:
             self._cache[key] = (now_ns, model)
         while len(self._cache) > self.max_entries:
             self._cache.popitem(last=False)
@@ -848,6 +868,7 @@ class ComboPhysicsResult:
     model_tags: tuple[str, ...]
     parsed_legs: tuple[ParsedLeg, ...]
     dc_params: dict[str, dict[str, float]] = field(default_factory=dict)
+    study_diagnostics: list[dict] | None = None
 
 
 @lru_cache(maxsize=8192)
@@ -930,6 +951,14 @@ def price_combo_m7(
     compute_sensitivities: bool = True,
 ) -> ComboPhysicsResult:
     """Price any 2..50-leg combo with M7 4D Physics (or `mode='naive'`)."""
+    if mode in ("s1", "s2", "s3", "s4", "s5"):
+        from poly_rfq.pricing.soccer_study import price_study
+
+        return price_study(
+            legs_meta, leg_probs, mode=mode, calibrator=calibrator,
+            match_legs_provider=match_legs_provider, leg_books=leg_books,
+            now_ns=now_ns, corr_shock=corr_shock,
+        )
     parsed = tuple(parse_leg_meta(m) for m in legs_meta)
     k = len(parsed)
     ps_orig = [min(1.0 - 1e-4, max(1e-4, float(p))) for p in leg_probs]

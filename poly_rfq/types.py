@@ -65,6 +65,18 @@ class LegBook:
     conn_id: str = ""
     # On-demand snapshots can first be observed long after the book last changed.
     observed_ts_ns: int = 0
+    # H60 attestation at the RFQ cut. Zero is failed, None is pre-H60 data.
+    ws_verified_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FeedGap:
+    kind: Literal["book", "rfq", "session"]
+    positions: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("book", "rfq", "session") or (self.kind == "book") != bool(self.positions):
+            raise ValueError("Invalid feed gap")
 
 
 @dataclass(slots=True)
@@ -85,6 +97,11 @@ class RFQRequest:
     conn_id: str = ""
     session_id: str = ""
     legs_meta: tuple[LegMeta, ...] = ()
+    # Both absent on old captures: preserve legacy on-demand snapshot reconstruction.
+    observed_jump_3m: float | None = None
+    jump_history_complete: bool | None = None
+    # All physical CLOB sources verified at receipt. None = archived age-only policy.
+    ws_healthy: bool | None = None
 
     def submission_slack_ns(self, ready_ns: int) -> int:
         """Time left to reach the venue. An absent or expired deadline gives no window."""

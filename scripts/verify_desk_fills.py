@@ -146,7 +146,11 @@ def _verify_fill(
     pnl = 0.0
     if done:
         last_leg = max(known[pid][0] for pid in legs)
-        _require(fill["settled_ts_ns"] == max(received, last_leg), "Settlement time mismatch")
+        # Raw receipt is still required above for execution chronology. A delayed
+        # confirmation can only settle at its journal clock, after all legs are known.
+        confirmed = trade.get("journal_ns", received)
+        _require(confirmed >= received, "Invalid confirmation clock")
+        _require(fill["settled_ts_ns"] == max(confirmed, last_leg), "Settlement time mismatch")
         yes = math.prod(known[pid][1] for pid in legs)
         _require(fill["payout_yes"] == yes, "Settlement payout mismatch")
         pnl = ((1 - yes if direction == "BUY" else yes) * filled - collateral) / SCALE
@@ -163,11 +167,22 @@ def verify_desk_fills(report: dict, data_dir: str | Path = "data/live") -> dict:
     strategies = report["strategies"]
     unique = {f["rfq_id"] for s in strategies.values() for f in s["fills"]}
     _require(unique and all(unique), "No fills or empty RFQ ID")
-    ids = pa.array(sorted(unique))
-    requests = _first_records(root / "normalized" / "rfq_requests", ids, start, end)
-    trades = _first_records(root / "normalized" / "rfq_trades", ids, start, end)
+    if (root / "index.sqlite").is_file():
+        from poly_rfq.storage.audit import evidence
+
+        if "capture_id" in report:
+            from poly_rfq.storage.journal import status
+
+            _require(report["capture_id"] == status(root)["id"], "Capture ID mismatch")
+        requests, trades, known = evidence(
+            root, unique, start, end, through=report.get("through_seq")
+        )
+    else:
+        ids = pa.array(sorted(unique))
+        requests = _first_records(root / "normalized" / "rfq_requests", ids, start, end)
+        trades = _first_records(root / "normalized" / "rfq_trades", ids, start, end)
+        known = _first_outcomes(root, end)
     _require(requests.keys() == trades.keys() == unique, "Missing request or venue trade in window")
-    known = _first_outcomes(root, end)
     counts = {}
     for name, strategy in strategies.items():
         guard = 250 * MS if name == "latency_250" else 0
@@ -181,7 +196,9 @@ def verify_desk_fills(report: dict, data_dir: str | Path = "data/live") -> dict:
             seen.add(rid)
             try:
                 slacks.append(
-                    _verify_fill(f, requests[rid], trades[rid], known, guard, enforce_deadline=enforce_dl)
+                    _verify_fill(
+                        f, requests[rid], trades[rid], known, guard, enforce_deadline=enforce_dl
+                    )
                 )
             except ValueError as exc:
                 raise ValueError(f"{name} {rid}: {exc}") from exc

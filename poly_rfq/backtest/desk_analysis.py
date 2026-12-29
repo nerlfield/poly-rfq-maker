@@ -55,8 +55,8 @@ SCENARIOS = {
 class AnalysisDesk(StrategyTracker):
     """Observe the desk's decisions without changing its fill or accounting logic."""
 
-    def __init__(self, name: str):
-        label, options = SCENARIOS[name]
+    def __init__(self, name: str, *, scenario=None):
+        label, options = SCENARIOS[name] if scenario is None else scenario
         super().__init__(name, **options)
         self.label = label
         self.outbid_gaps = {"BUY": [], "SELL": []}
@@ -112,7 +112,7 @@ class AnalysisDesk(StrategyTracker):
             "summary": self.summary_dict(),
             "pending": len(self.pending),
             "outbid": n_outbid,
-            "timed_out": c["expired"] - n_outbid,
+            "timed_out": c["expired"] - n_outbid - c.get("uncertain_expired", 0),
             "outbid_gaps": self.outbid_gaps,
             "trades": self.trade_count,
             "raw_settled": self.raw_settled,
@@ -440,6 +440,11 @@ def validate_result(result: dict[str, Any]) -> None:
         <= result["end_ns"]
     ):
         raise ValueError("Invalid capture timestamps")
+    validate_ledgers(result, received)
+
+
+def validate_ledgers(result, received):
+    """Check accounting for each portfolio, independent of the scenario set."""
     for name, strategy in result["strategies"].items():
         summary = strategy["summary"]
         c = summary["counts"]
@@ -449,9 +454,9 @@ def validate_result(result: dict[str, Any]) -> None:
             c["received"] != received
             or c["received"] != c["quoted"] + c["rejected"]
             or c["quoted"]
-            != strategy["timed_out"] + strategy["outbid"] + strategy["pending"] + len(fills)
+            != c["expired"] + strategy["pending"] + len(fills)
             or c["rejected"] != sum(summary["rejects"].values())
-            or c["expired"] != strategy["timed_out"] + strategy["outbid"]
+            or c["expired"] != strategy["timed_out"] + strategy["outbid"] + c.get("uncertain_expired", 0)
             or c["executed"] != len(fills)
             or summary["settled_fills"] != len(settled)
             or summary["open_fills"] != len(fills) - len(settled)

@@ -21,9 +21,11 @@ import random
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 
-import websockets
+from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 try:
@@ -33,6 +35,15 @@ except ImportError:  # pragma: no cover
 
 from poly_rfq.config import FeedsConfig
 from poly_rfq.feeds.catalog import MarketCatalog
+from poly_rfq.feeds.delivery import (
+    FUTURE_TOLERANCE_NS,
+    MAX_QUEUE_NS,
+    MAX_SKEW_NS,
+    MarketDelivery,
+    TimedMarketConnection,
+)
+from poly_rfq.feeds.health import FeedHealth
+from poly_rfq.pricing.leg_fair import bounded_book_mid
 from poly_rfq.types import BookLevel, LegBook
 
 log = logging.getLogger(__name__)
@@ -92,6 +103,9 @@ class OrderBookState:
         self.recv_ts_ns: int = 0
         self.conn_id: str = ""
         self.dirty: bool = False
+        self.delivery_valid = False
+        self._bid_levels = self._ask_levels = None
+        self._prices: LegBook | None = None
 
     def apply_book_snapshot(
         self,
@@ -116,6 +130,7 @@ class OrderBookState:
             if p is not None and s is not None and 0.0 < p < 1.0 and s > 0.0:
                 new_asks[p] = s
 
+        self._bid_levels = self._ask_levels = self._prices = None
         self.bids = new_bids
         self.asks = new_asks
         self.best_bid = max(self.bids.keys()) if self.bids else None
@@ -124,6 +139,28 @@ class OrderBookState:
         self.recv_ts_ns = recv_ts_ns
         self.conn_id = conn_id
         self.dirty = True
+
+    def _touch(self, bid, ask):
+        # On the CLOB wire 0 for best_bid and 1 for best_ask mean
+        # *empty side*, not broken subscription or a tradable price.
+        if bid is not None and 0 <= bid < 1:
+            if bid == 0:
+                self.bids.clear()
+                self._bid_levels = None
+            elif self.best_bid is None or bid < self.best_bid or self._bid_levels is None:
+                for price in [p for p in self.bids if p > bid + 1e-9]:
+                    del self.bids[price]
+                    self._bid_levels = None
+            self.best_bid = bid or None
+        if ask is not None and 0 < ask <= 1:
+            if ask == 1:
+                self.asks.clear()
+                self._ask_levels = None
+            elif self.best_ask is None or ask > self.best_ask or self._ask_levels is None:
+                for price in [p for p in self.asks if p < ask - 1e-9]:
+                    del self.asks[price]
+                    self._ask_levels = None
+            self.best_ask = ask if ask < 1 else None
 
     def apply_price_change(
         self,
@@ -146,29 +183,28 @@ class OrderBookState:
             else:
                 book = None
             if book is not None:
+                if book is self.bids:
+                    if (
+                        not self._bid_levels
+                        or len(self._bid_levels) < 10
+                        or price >= self._bid_levels[-1].price
+                    ):
+                        self._bid_levels = None
+                elif (
+                    not self._ask_levels
+                    or len(self._ask_levels) < 10
+                    or price <= self._ask_levels[-1].price
+                ):
+                    self._ask_levels = None
                 if size <= 1e-12:
                     book.pop(price, None)
                 else:
                     book[price] = size
-
-        if best_bid is not None and 0.0 < best_bid < 1.0:
-            self.best_bid = best_bid
-            for p in [lvl_p for lvl_p in self.bids if lvl_p > best_bid + 1e-9]:
-                self.bids.pop(p, None)
-        elif self.bids:
-            self.best_bid = max(self.bids.keys())
-        else:
-            self.best_bid = None
-
-        if best_ask is not None and 0.0 < best_ask < 1.0:
-            self.best_ask = best_ask
-            for p in [lvl_p for lvl_p in self.asks if lvl_p < best_ask - 1e-9]:
-                self.asks.pop(p, None)
-        elif self.asks:
-            self.best_ask = min(self.asks.keys())
-        else:
-            self.best_ask = None
-
+        self._touch(best_bid, best_ask)
+        if best_bid is None:
+            self.best_bid = max(self.bids, default=None)
+        if best_ask is None:
+            self.best_ask = min(self.asks, default=None)
         self.exchange_ts_ms = exchange_ts_ms
         self.recv_ts_ns = recv_ts_ns
         self.conn_id = conn_id
@@ -183,36 +219,60 @@ class OrderBookState:
         recv_ts_ns: int,
         conn_id: str,
     ) -> None:
-        if best_bid is not None and 0.0 < best_bid < 1.0:
-            self.best_bid = best_bid
-            # Prune stale bid levels strictly above the authoritative venue best bid
-            for p in [lvl_p for lvl_p in self.bids if lvl_p > best_bid + 1e-9]:
-                self.bids.pop(p, None)
-        if best_ask is not None and 0.0 < best_ask < 1.0:
-            self.best_ask = best_ask
-            # Prune stale ask levels strictly below the authoritative venue best ask
-            for p in [lvl_p for lvl_p in self.asks if lvl_p < best_ask - 1e-9]:
-                self.asks.pop(p, None)
+        self._touch(best_bid, best_ask)
         self.exchange_ts_ms = exchange_ts_ms
         self.recv_ts_ns = recv_ts_ns
         self.conn_id = conn_id
         self.dirty = True
 
     def to_leg_book(self, top_n: int = 10) -> LegBook:
-        sorted_bids = sorted(self.bids.items(), key=lambda kv: kv[0], reverse=True)
-        sorted_asks = sorted(self.asks.items(), key=lambda kv: kv[0])
-        bid_lvls = tuple(BookLevel(price=p, size=s) for p, s in sorted_bids[:top_n])
-        ask_lvls = tuple(BookLevel(price=p, size=s) for p, s in sorted_asks[:top_n])
-
-        l2_bb = sorted_bids[0][0] if sorted_bids else None
-        l2_ba = sorted_asks[0][0] if sorted_asks else None
+        # Cache immutable top-ten tuples only. A deep level change still advances
+        # the receipt clock, and may later enter the top ten after a deletion.
+        bid_lvls = self._bid_levels if top_n == 10 else None
+        ask_lvls = self._ask_levels if top_n == 10 else None
+        if bid_lvls is None:
+            bid_lvls = tuple(
+                BookLevel(p, self.bids[p]) for p in sorted(self.bids, reverse=True)[:top_n]
+            )
+        if ask_lvls is None:
+            ask_lvls = tuple(BookLevel(p, self.asks[p]) for p in sorted(self.asks)[:top_n])
+        old = self._prices
+        if top_n == 10:
+            if (
+                old is not None
+                and old.bids is bid_lvls
+                and old.asks is ask_lvls
+                and old.best_bid == self.best_bid
+                and old.best_ask == self.best_ask
+            ):
+                return LegBook(
+                    self.leg_position_id,
+                    bid_lvls,
+                    ask_lvls,
+                    self.best_bid,
+                    self.best_ask,
+                    old.vwap_mid_100,
+                    old.vwap_mid_250,
+                    old.microprice,
+                    old.bid_depth_100,
+                    old.ask_depth_100,
+                    old.spread,
+                    self.last_trade_price,
+                    self.tick_size,
+                    self.exchange_ts_ms,
+                    self.recv_ts_ns,
+                    self.conn_id,
+                )
+            self._bid_levels, self._ask_levels = bid_lvls, ask_lvls
+        l2_bb = bid_lvls[0].price if bid_lvls else None
+        l2_ba = ask_lvls[0].price if ask_lvls else None
         # Authoritative best_bid / best_ask always takes precedence over lagging L2 levels
         bb = self.best_bid if self.best_bid is not None else l2_bb
         ba = self.best_ask if self.best_ask is not None else l2_ba
         l2_bid_synced = l2_bb is not None and bb is not None and abs(l2_bb - bb) <= 1e-6
         l2_ask_synced = l2_ba is not None and ba is not None and abs(l2_ba - ba) <= 1e-6
-        bb_sz = sorted_bids[0][1] if l2_bid_synced else 0.0
-        ba_sz = sorted_asks[0][1] if l2_ask_synced else 0.0
+        bb_sz = bid_lvls[0].size if l2_bid_synced else 0.0
+        ba_sz = ask_lvls[0].size if l2_ask_synced else 0.0
 
         micro: float | None = None
         spread: float | None = None
@@ -247,7 +307,7 @@ class OrderBookState:
         else:
             vwap_mid_250 = vwap_mid_100
 
-        return LegBook(
+        out = LegBook(
             leg_position_id=self.leg_position_id,
             bids=bid_lvls,
             asks=ask_lvls,
@@ -265,29 +325,63 @@ class OrderBookState:
             recv_ts_ns=self.recv_ts_ns,
             conn_id=self.conn_id,
         )
+        if top_n == 10:
+            self._prices = out
+        return out
+
+
+@lru_cache(maxsize=4096)
+def _inv(val: float | None) -> float | None:
+    if val is None or not math.isfinite(val):
+        return None
+    v = round(1.0 - float(val), 6)
+    return v if 0.0 < v < 1.0 else None
+
+
+def _mirror_100(levels: tuple[BookLevel, ...], touch: float) -> float | None:
+    # Same arithmetic/order as compute_vwap_price, but don't allocate a
+    # ten-level mirror for every tick. Inversion changes notional weights.
+    if not levels or abs((_inv(levels[0].price) or -1) - touch) > 1e-6:
+        return None
+    rem = 100.0
+    total = shares = 0.0
+    for level in levels:
+        price = _inv(level.price)
+        if price is None or level.size <= 0:
+            continue
+        take = min(rem, price * level.size)
+        total += take
+        shares += take / price
+        rem -= take
+        if rem <= 1e-9:
+            break
+    return total / shares if shares > 0 else None
+
+
+def mirrored_jump_mid(book: LegBook) -> float | None:
+    """Exact bounded $100 midpoint for the jump monitor only, never a quote."""
+    bid, ask = _inv(book.best_ask), _inv(book.best_bid)
+    if bid is None or ask is None or bid >= ask:
+        return None
+    b = _mirror_100(book.asks, bid)
+    a = _mirror_100(book.bids, ask)
+    if b is None or a is None:
+        # Use the authoritative implementation for incomplete/lagging L2.
+        return bounded_book_mid(mirror_leg_book(book, "jump"))
+    return min(ask, max(bid, (b + a) * 0.5))
 
 
 def mirror_leg_book(book: LegBook, target_position_id: str) -> LegBook:
     """Exact Polymarket CTF binary complement mirror: NO_bid = 1 - YES_ask, NO_ask = 1 - YES_bid."""
 
-    def _inv(val: float | None) -> float | None:
-        if val is None or not math.isfinite(val):
-            return None
-        v = round(1.0 - float(val), 6)
-        return v if 0.0 < v < 1.0 else None
-
     bb = _inv(book.best_ask)
     ba = _inv(book.best_bid)
     # Mirror full L2 levels when present (live WS), preserving descending bids / ascending asks
     bids = tuple(
-        BookLevel(price=p, size=lvl.size)
-        for lvl in book.asks
-        if (p := _inv(lvl.price)) is not None
+        BookLevel(price=p, size=lvl.size) for lvl in book.asks if (p := _inv(lvl.price)) is not None
     )
     asks = tuple(
-        BookLevel(price=p, size=lvl.size)
-        for lvl in book.bids
-        if (p := _inv(lvl.price)) is not None
+        BookLevel(price=p, size=lvl.size) for lvl in book.bids if (p := _inv(lvl.price)) is not None
     )
     spread = round(ba - bb, 6) if (bb is not None and ba is not None and ba > bb) else None
     if bids or asks:
@@ -341,6 +435,7 @@ def mirror_leg_book(book: LegBook, target_position_id: str) -> LegBook:
         exchange_ts_ms=book.exchange_ts_ms,
         recv_ts_ns=book.recv_ts_ns,
         observed_ts_ns=book.observed_ts_ns,
+        ws_verified_ns=book.ws_verified_ns,
         conn_id=book.conn_id,
     )
 
@@ -360,6 +455,7 @@ def leg_book_to_snapshot_record(book: LegBook, *, now_ns: int, trigger: str) -> 
         "last_trade_price": book.last_trade_price,
         "tick_size": book.tick_size,
         "book_age_ms": age_ms if math.isfinite(age_ms) else None,
+        "ws_verified_ns": book.ws_verified_ns,
         "trigger": trigger,
         "exchange_ts_ms": book.exchange_ts_ms,
         "recv_ts_ns": book.recv_ts_ns or now_ns,
@@ -377,9 +473,15 @@ class _ClobShard:
     def __init__(self, shard_idx: int) -> None:
         self.shard_idx = shard_idx
         self.conn_id = f"clob-{shard_idx}"
-        self.tokens: OrderedDict[str, None] = OrderedDict()
-        self.pending_sub: asyncio.Queue[str] = asyncio.Queue(maxsize=4096)
-        self.pending_unsub: asyncio.Queue[str] = asyncio.Queue(maxsize=4096)
+        # Desired token -> subscription version. Only the socket task mutates `wired`.
+        self.tokens: OrderedDict[str, int] = OrderedDict()
+        self.changed = asyncio.Event()
+        self.generation = 0
+        self.delivery = MarketDelivery()
+        self.connected = False
+        self.wired: dict[str, int] = {}
+        self.retired: set[str] = set()
+        self.subscribing: dict[str, int] = {}  # send() may yield before wired is updated
         self.task: asyncio.Task[None] | None = None
 
 
@@ -391,14 +493,34 @@ class ClobMarketListener:
         config: FeedsConfig,
         catalog: MarketCatalog,
         *,
+        health: FeedHealth | None = None,
         on_raw_message: RawClobCallback | None = None,
         on_book_update: Callable[[LegBook], None] | None = None,
+        on_mirror_mid: Callable[[str, int, float | None], None] | None = None,
+        on_depth: Callable[[LegBook, str, dict[str, Any], int, str], None] | None = None,
+        on_subscription: Callable[[str, str, tuple[str, ...]], None] | None = None,
+        on_book_gap: Callable[[tuple[str, ...], int, str], None] | None = None,
         on_market_resolved: Callable[[str, dict[str, Any], int], None] | None = None,
     ) -> None:
         self.config = config
         self.catalog = catalog
+        self.health = health
         self.on_raw_message = on_raw_message
         self.on_book_update = on_book_update
+        self.on_mirror_mid = on_mirror_mid
+        self.on_depth = on_depth
+        self.on_subscription = on_subscription
+        self.on_book_gap = on_book_gap
+        self._subscription_version = 0
+        # Catalog entries can be evicted before the socket. Preserve actual source
+        # identity for gap invalidation even when the metadata mapping is gone.
+        self._book_owner: dict[str, str] = {}
+        self.ignored_before_snapshot = 0
+        self.book_invalidations = 0
+        self.evictions = self.prefetch_skipped = self.dwell_skipped = 0
+        self.rerouted = self.forced_rotations = 0
+        self.empty_side_updates = self.two_sided_recoveries = 0
+        self._one_sided: set[str] = set()
         self.on_market_resolved = on_market_resolved
 
         self._books: OrderedDict[str, OrderBookState] = OrderedDict()  # keyed by leg_position_id
@@ -425,65 +547,133 @@ class ClobMarketListener:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _invalidate(self, tokens: Sequence[str], reason: str) -> None:
+        affected: set[str] = set()
+        for token in tokens:
+            pid = self._book_owner.pop(token, None)
+            if pid is None:
+                continue
+            state = self._books.get(pid)
+            if state is None or state.clob_token_id != token:
+                continue
+            del self._books[pid]
+            self._one_sided.discard(pid)
+            self.book_invalidations += 1
+            affected.add(pid)
+            comp = self.catalog.get_complement_position_id(pid)
+            if comp is not None:
+                affected.add(comp)
+        if affected:
+            if self.health:
+                self.health.record("book_gap", reason=reason, positions=len(affected))
+            if self.on_book_gap:
+                self.on_book_gap(tuple(sorted(affected)), time.time_ns(), reason)
+
+    def _disconnect(self, shard: _ClobShard, generation: int) -> None:
+        # Synchronous: no book may be used during close handshakes or backoff.
+        if generation != shard.generation or not shard.connected:
+            return
+        shard.connected = False
+        if self.health and shard.conn_id in self.health.connections:
+            self.health.record("delivery_final", shard.conn_id, **shard.delivery.sample())
+        shard.delivery = MarketDelivery()
+        shard.wired.clear()
+        shard.subscribing.clear()
+        shard.retired.clear()
+        self._invalidate(tuple(shard.tokens), "disconnect")
+
     def _spawn_shard_if_running(self, shard: _ClobShard) -> None:
         if self._running and shard.task is None and not self._stop_event.is_set():
             shard.task = asyncio.create_task(self._shard_loop(shard), name=shard.conn_id)
 
-    def _assign_token_to_shard(self, clob_id: str) -> bool:
+    def _assign_token_to_shard(
+        self, clob_id: str, *, prefetch: bool = False, protected: dict[str, None] | None = None
+    ) -> bool:
         if not clob_id or clob_id in self._resolved_tokens:
             return False
         if clob_id in self._token_to_shard:
-            self._token_to_shard.move_to_end(clob_id)
+            if not prefetch:
+                self._token_to_shard.move_to_end(clob_id)
             return False
 
-        # Find an existing shard with free capacity
-        target_shard: _ClobShard | None = None
-        for sh in self._shards:
-            if len(sh.tokens) < self._tokens_per_socket:
-                target_shard = sh
-                break
+        # The server doesn't tag frames with subscription versions. Don't force
+        # a whole socket (and all its jump histories) to restart just because
+        # the oldest LRU slot happens to be on this token's previous socket.
+        def clean(sh):
+            return (
+                clob_id not in sh.retired
+                and clob_id not in sh.wired
+                and clob_id not in sh.subscribing
+            )
 
-        # Or spawn a new shard up to `_max_sockets`
-        if (
-            target_shard is None
-            and len(self._shards) < self._max_sockets
-            and len(self._token_to_shard) < self._max_capacity
-        ):
-            target_shard = _ClobShard(len(self._shards))
-            self._shards.append(target_shard)
-            self._spawn_shard_if_running(target_shard)
-
-        # At full multi-socket capacity: LRU-evict oldest token ONLY if it has dwelled >= 120s
-        # (prevents continuous subscribe/unsubscribe cache-thrashing storms during peak hours!)
+        target_shard = fallback = None
+        if len(self._token_to_shard) < self._max_capacity:
+            # Unopened sockets have zero load. Stripe admission order across
+            # sockets, never move a live subscription just to rebalance counts.
+            for sh in self._shards:
+                if len(sh.tokens) >= self._tokens_per_socket:
+                    continue
+                if not clean(sh):
+                    fallback = sh
+                elif target_shard is None or len(sh.tokens) < len(target_shard.tokens):
+                    target_shard = sh
+            if (target_shard is None or target_shard.tokens) and len(
+                self._shards
+            ) < self._max_sockets:
+                target_shard = _ClobShard(len(self._shards))
+                self._shards.append(target_shard)
+                self._spawn_shard_if_running(target_shard)
         now_m = time.monotonic()
         if target_shard is None:
-            if not self._token_to_shard:
+            if prefetch:
+                # No LRU promotions, evictions or reconnects for optional inputs.
+                self.prefetch_skipped += 1
                 return False
-            oldest_tok = next(iter(self._token_to_shard))
-            if (now_m - self._token_sub_mono.get(oldest_tok, 0.0)) < self._min_evict_dwell_s:
-                return False
-            evict_tok, evict_shard_idx = self._token_to_shard.popitem(last=False)
-            self._token_sub_mono.pop(evict_tok, None)
-            evict_pid = self.catalog.get_position_id_for_clob(evict_tok)
-            if evict_pid:
-                self._books.pop(evict_pid, None)
-            self._books.pop(evict_tok, None)
-            target_shard = self._shards[evict_shard_idx]
-            target_shard.tokens.pop(evict_tok, None)
-            with contextlib.suppress(asyncio.QueueFull):
-                target_shard.pending_unsub.put_nowait(evict_tok)
+            # Bounded scan. An ineligible oldest slot must not head-of-line
+            # block every other shard. Fall back to the original safety fence
+            # when only an already-used socket can serve a required token.
+            victim = first = None
+            for index, (token, owner) in enumerate(self._token_to_shard.items()):
+                if index == 128:
+                    break
+                if protected and token in protected:
+                    continue
+                if now_m - self._token_sub_mono.get(token, 0.0) < self._min_evict_dwell_s:
+                    continue
+                sh = self._shards[owner]
+                if clean(sh):
+                    target_shard, victim = sh, token
+                    break
+                if fallback is None:
+                    fallback, first = sh, token
+            if target_shard is None:
+                if fallback is None:
+                    self.dwell_skipped += 1
+                    return False
+                target_shard, victim = fallback, first
+            if victim is not None:
+                del self._token_to_shard[victim]
+                self._token_sub_mono.pop(victim, None)
+                self._invalidate([victim], "eviction")
+                target_shard.tokens.pop(victim)
+                self.evictions += 1
+        if fallback is not None and target_shard is not fallback:
+            self.rerouted += 1
 
-        target_shard.tokens[clob_id] = None
+        self._subscription_version += 1
+        target_shard.tokens[clob_id] = self._subscription_version
         self._token_to_shard[clob_id] = target_shard.shard_idx
         self._token_sub_mono[clob_id] = now_m
-        with contextlib.suppress(asyncio.QueueFull):
-            target_shard.pending_sub.put_nowait(clob_id)
+        target_shard.changed.set()
         return True
 
-    def request_subscribe_position_ids(self, position_ids: Sequence[str]) -> int:
+    def request_subscribe_position_ids(
+        self, position_ids: Sequence[str], *, prefetch: bool = False
+    ) -> int:
         """Schedule CLOB WS subscriptions for active (unresolved) leg position IDs."""
         added = 0
         dedup = bool(self.config.clob_ws_dedup_complements)
+        required = {}
         for pid in position_ids:
             pid_s = str(pid)
             if self.catalog.get_leg_resolution(pid_s) is not None:
@@ -500,13 +690,18 @@ class ClobMarketListener:
                     direct_clob = self.catalog.get_clob_token_id(pid_s)
                     if comp_clob in self._token_to_shard:
                         # Complement already subscribed -> pin it hot; get_leg_book mirrors exact 1-p book
-                        self._token_to_shard.move_to_end(comp_clob)
+                        if not prefetch:
+                            required[comp_clob] = None
+                            self._token_to_shard.move_to_end(comp_clob)
                         continue
                     if direct_clob not in self._token_to_shard:
                         # Pick deterministic canonical token per binary market -> 2x effective socket capacity
                         target_pid = pid_s if pid_s <= comp_pid else comp_pid
             clob_id = self.catalog.get_clob_token_id(target_pid)
-            if self._assign_token_to_shard(clob_id):
+            required[clob_id] = None
+        # Protect every current ticket leg before touching any LRU victim.
+        for clob_id in required:
+            if self._assign_token_to_shard(clob_id, prefetch=prefetch, protected=required):
                 added += 1
         return added
 
@@ -529,17 +724,14 @@ class ClobMarketListener:
                 continue
             if mark_resolved:
                 self._mark_resolved_token(clob_id)
-            pid = self.catalog.get_position_id_for_clob(clob_id)
-            self._books.pop(pid, None)
-            self._books.pop(clob_id, None)
+            self._invalidate([clob_id], "resolved" if mark_resolved else "unsubscribe")
             shard_idx = self._token_to_shard.pop(clob_id, None)
             self._token_sub_mono.pop(clob_id, None)
             if shard_idx is None:
                 continue
             shard = self._shards[shard_idx]
             shard.tokens.pop(clob_id, None)
-            with contextlib.suppress(asyncio.QueueFull):
-                shard.pending_unsub.put_nowait(clob_id)
+            shard.changed.set()
             removed += 1
             if mark_resolved:
                 self.unsubscribed_resolved += 1
@@ -552,7 +744,6 @@ class ClobMarketListener:
         clob_ids: list[str] = []
         for pid in position_ids:
             pid_s = str(pid)
-            self._books.pop(pid_s, None)
             clob_id = self.catalog.get_clob_token_id(pid_s)
             if clob_id:
                 clob_ids.append(clob_id)
@@ -566,17 +757,63 @@ class ClobMarketListener:
         return self.unsubscribe_position_ids(pids, mark_resolved=mark_resolved)
 
     def get_leg_book(self, leg_position_id: str) -> LegBook | None:
+        return self.book_source(leg_position_id)[1]
+
+    def has_direct_book(self, pid: str) -> bool:
+        return pid in self._books
+
+    def book_source(
+        self, leg_position_id: str, *, views: dict[str, LegBook] | None = None
+    ) -> tuple[str, LegBook | None]:
+        """Return the selected physical source and the direct or mirrored pricing view."""
         pid_s = str(leg_position_id)
+        if (
+            self.catalog.get_clob_token_id(pid_s) in self._resolved_tokens
+            or self.catalog.get_leg_resolution(pid_s) is not None
+        ):
+            return pid_s, None
         direct = self._books.get(pid_s)
+        if direct and self.catalog.get_clob_token_id(pid_s) != direct.clob_token_id:
+            direct = None
         comp_pid = self.catalog.get_complement_position_id(pid_s)
         comp = self._books.get(comp_pid) if comp_pid is not None else None
+        if comp and self.catalog.get_clob_token_id(comp_pid) != comp.clob_token_id:
+            comp = None
         if direct is not None and (comp is None or direct.recv_ts_ns >= comp.recv_ts_ns):
             self._books.move_to_end(pid_s)
-            return direct.to_leg_book()
+            return pid_s, direct.to_leg_book() if views is None else views[pid_s]
         if comp is not None and comp_pid is not None:
             self._books.move_to_end(comp_pid)
-            return mirror_leg_book(comp.to_leg_book(), pid_s)
-        return None
+            return comp_pid, mirror_leg_book(
+                comp.to_leg_book() if views is None else views[comp_pid], pid_s
+            )
+        return pid_s, None
+
+    def quote_book(
+        self, pid: str, cut_ns: int, *, views: dict[str, LegBook] | None = None
+    ) -> tuple[str, LegBook | None]:
+        """Freeze the selected physical socket's health, never mutate cached depth."""
+        physical, book = self.book_source(pid, views=views)
+        if book is None:
+            return physical, None
+        state = self._books[physical]
+        token = state.clob_token_id
+        idx = self._token_to_shard.get(token)
+        sh = self._shards[idx] if idx is not None else None
+        ok = bool(
+            self.health
+            and sh
+            and sh.connected
+            and state.delivery_valid
+            and not sh.delivery.backed_up()
+            and book.conn_id == sh.conn_id
+            and token in sh.tokens
+            and sh.wired.get(token) == sh.tokens[token]
+            and 0 < book.recv_ts_ns <= cut_ns
+            and book.observed_ts_ns <= cut_ns
+            and self.health.quote_healthy(sh.conn_id, sh.generation, token, cut_ns)
+        )
+        return physical, replace(book, ws_verified_ns=cut_ns if ok else 0)
 
     def get_dirty_books(self, *, clear_dirty: bool = True) -> list[LegBook]:
         out: list[LegBook] = []
@@ -586,6 +823,19 @@ class ClobMarketListener:
                 if clear_dirty:
                     state.dirty = False
         return out
+
+    def delivery_sample(self) -> dict:
+        rows = {}
+        for sh in self._shards:
+            if sh.connected:
+                c = self.health.connections.get(sh.conn_id) if self.health else None
+                rows[sh.conn_id] = dict(
+                    generation=sh.generation,
+                    wired=len(sh.wired),
+                    blocked=bool(c and c.delivery_block_ns is not None) or sh.delivery.backed_up(),
+                    **sh.delivery.sample(),
+                )
+        return rows
 
     def count_stale_legs(self, now_ns: int, stale_ms: float = 60_000.0) -> int:
         stale = 0
@@ -628,6 +878,8 @@ class ClobMarketListener:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             try:
+                if self.health:
+                    self.health.attempt(shard.conn_id)
                 await self._run_shard_connection(shard)
                 backoff = self.config.reconnect_min_backoff_s
             except asyncio.CancelledError:
@@ -638,6 +890,8 @@ class ClobMarketListener:
                     backoff = self.config.reconnect_min_backoff_s
                 self.reconnects += 1
                 delay = min(self.config.reconnect_max_backoff_s, backoff) + random.uniform(0.0, 0.5)
+                if self.health:
+                    self.health.disconnected(shard.conn_id, exc, delay)
                 log.warning(
                     "[%s] CLOB WS disconnected (%s); reconnecting in %.2fs",
                     shard.conn_id,
@@ -654,74 +908,61 @@ class ClobMarketListener:
     async def _run_shard_connection(self, shard: _ClobShard) -> None:
         conn_id = shard.conn_id
         send_lock = asyncio.Lock()
-        # Drain any queued sub/unsub into shard.tokens before opening socket
-        while not shard.pending_unsub.empty():
-            try:
-                shard.tokens.pop(shard.pending_unsub.get_nowait(), None)
-            except asyncio.QueueEmpty:
-                break
-        while not shard.pending_sub.empty():
-            try:
-                tok = shard.pending_sub.get_nowait()
-                if tok not in self._resolved_tokens:
-                    shard.tokens[tok] = None
-            except asyncio.QueueEmpty:
-                break
-
-        if not shard.tokens:
-            try:
-                first_tok = await asyncio.wait_for(shard.pending_sub.get(), timeout=2.0)
-                shard.tokens[first_tok] = None
-            except TimeoutError:
-                pass
+        while not shard.tokens:
+            shard.changed.clear()
+            await shard.changed.wait()
+        shard.generation += 1
+        generation = shard.generation
 
         async def _safe_send(ws_sock: Any, payload_str: str) -> None:
             async with send_lock:
                 await ws_sock.send(payload_str)
 
-        async with websockets.connect(
+        async with connect(
             self.config.clob_ws_url,
+            create_connection=TimedMarketConnection,
             ping_interval=None,
             close_timeout=5.0,
             max_size=8 * 1024 * 1024,
         ) as ws:
-            # Subscribe in chunks BEFORE starting periodic text "PING":
-            # chunk 0 initializes the market channel (`type: "market"`);
-            # subsequent chunks MUST use `operation: "subscribe"` (paced slightly to avoid snapshot burst).
-            initial_tokens = list(shard.tokens.keys())[: self._tokens_per_socket]
-            batch_sz = max(1, self.config.clob_ws_subscribe_batch_size)
-            sent_initial = False
-            for i in range(0, len(initial_tokens), batch_sz):
-                chunk = initial_tokens[i : i + batch_sz]
-                if not sent_initial:
-                    sub_msg: dict[str, Any] = {
-                        "assets_ids": chunk,
-                        "type": "market",
-                        "custom_feature_enabled": True,
-                    }
-                    sent_initial = True
-                else:
-                    await asyncio.sleep(0.05)
-                    sub_msg = {
-                        "assets_ids": chunk,
-                        "operation": "subscribe",
-                        "custom_feature_enabled": True,
-                    }
-                await _safe_send(ws, json.dumps(sub_msg, separators=(",", ":")))
-            log.info("[%s] Subscribed to %d CLOB leg tokens", conn_id, len(initial_tokens))
-
-            ping_task = asyncio.create_task(self._ping_loop(ws, conn_id, _safe_send))
-            sub_task = asyncio.create_task(
-                self._dynamic_subscribe_loop(
-                    ws, shard, _safe_send, already_initialized=sent_initial
-                )
-            )
+            if self.health:
+                self.health.record("connected", conn_id)
+            shard.delivery = MarketDelivery(ws.pending_ns)
+            shard.connected = True
+            ping_task = sub_task = None
             try:
+                # Subscribe BEFORE the first PING; pace initial snapshot bursts.
+                batch_size = max(1, self.config.clob_ws_subscribe_batch_size)
+                initial = list(shard.tokens.items())
+                initialized = False
+                for i in range(0, len(initial), batch_size):
+                    if i:
+                        await asyncio.sleep(0.05)
+                    batch = {
+                        t: v for t, v in initial[i : i + batch_size] if shard.tokens.get(t) == v
+                    }
+                    if batch:
+                        await self._subscribe(ws, shard, _safe_send, batch, initialized)
+                        initialized = True
+                log.info("[%s] Subscribed to %d CLOB leg tokens", conn_id, len(shard.wired))
+                ping_task = asyncio.create_task(self._ping_loop(ws, shard, _safe_send))
+                sub_task = asyncio.create_task(
+                    self._dynamic_subscribe_loop(
+                        ws, shard, _safe_send, already_initialized=initialized
+                    )
+                )
                 # Expect at least a text "PONG" within 35s since we send text "PING" every 10s
                 recv_timeout = max(25.0, self.config.clob_ws_ping_interval_s * 3.5)
+                # recv() needn't yield while a socket has queued data. Bound
+                # each shard's turn even during a reconnect or price burst.
+                yield_at = time.monotonic() + 0.002
                 while not self._stop_event.is_set():
+                    if time.monotonic() >= yield_at:
+                        await asyncio.sleep(0)
+                        yield_at = time.monotonic() + 0.002
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
+                        async with asyncio.timeout(recv_timeout):
+                            raw = await ws.recv()
                     except TimeoutError as exc:
                         raise ConnectionError(
                             f"CLOB WS silent freeze (no PONG/data in {recv_timeout:.0f}s)"
@@ -731,38 +972,73 @@ class ClobMarketListener:
                         raise ConnectionError(f"CLOB WS closed: code={code}") from exc
 
                     recv_ts_ns = time.time_ns()
+                    if not shard.delivery.dequeue() and self.health:
+                        self.health.delivery_fault(conn_id, generation, "local_queue")
                     self.last_msg_ts_ns = recv_ts_ns
                     if isinstance(raw, bytes):
                         raw = raw.decode("utf-8", errors="replace")
                     if raw == "PONG" or raw == "PING":
+                        if raw == "PONG" and self.health:
+                            self.health.pong(conn_id)
                         continue
-                    self._handle_raw_text(raw, recv_ts_ns, conn_id)
+                    self._handle_raw_text(raw, recv_ts_ns, conn_id, generation=generation)
             finally:
-                ping_task.cancel()
-                sub_task.cancel()
-                await asyncio.gather(ping_task, sub_task, return_exceptions=True)
+                self._disconnect(shard, generation)
+                tasks = [t for t in (ping_task, sub_task) if t is not None]
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _ping_loop(
         self,
         ws: Any,
-        conn_id: str,
+        shard: _ClobShard,
         safe_send: Callable[[Any, str], Any],
     ) -> None:
         """Application-level text 'PING' every 10s per Polymarket CLOB WS spec (serialized via send_lock)."""
+        conn_id = shard.conn_id
+        generation = shard.generation
         try:
             while not self._stop_event.is_set():
                 await asyncio.sleep(self.config.clob_ws_ping_interval_s)
                 try:
+                    if self.health:
+                        self.health.ping(conn_id)
                     await safe_send(ws, "PING")
-                except ConnectionClosed:
-                    return
                 except Exception as exc:
-                    log.warning("[%s] CLOB text PING send error (%s); forcing reconnect", conn_id, exc)
+                    self._disconnect(shard, generation)
+                    if self.health:
+                        self.health.record("ping_failed", conn_id, error=type(exc).__name__)
+                    log.warning(
+                        "[%s] CLOB text PING send error (%s); forcing reconnect", conn_id, exc
+                    )
                     with contextlib.suppress(Exception):
                         await ws.close(code=1011, reason="ping send failed")
                     return
         except asyncio.CancelledError:
             return
+
+    async def _subscribe(
+        self, ws, shard, safe_send, batch: dict[str, int], initialized: bool
+    ) -> None:
+        # The venue doesn't echo subscription versions. Reusing a token on this
+        # socket could accept a delayed old snapshot. Re-open just this shard.
+        if shard.retired.intersection(batch):
+            self.forced_rotations += 1
+            raise ConnectionError("Subscription version changed; fresh socket required")
+        tokens = list(batch)
+        message = {"assets_ids": tokens, "custom_feature_enabled": True}
+        message.update({"operation": "subscribe"} if initialized else {"type": "market"})
+        shard.subscribing = batch
+        try:
+            await safe_send(ws, json.dumps(message, separators=(",", ":")))
+        finally:
+            shard.subscribing = {}
+        shard.wired.update(batch)
+        if self.on_subscription:
+            self.on_subscription(shard.conn_id, "subscribe", tuple(tokens))
+        if self.health:
+            self.health.subscribed(shard.conn_id, tokens)
 
     async def _dynamic_subscribe_loop(
         self,
@@ -772,87 +1048,102 @@ class ClobMarketListener:
         *,
         already_initialized: bool,
     ) -> None:
-        conn_id = shard.conn_id
-        initialized = already_initialized
+        # Reconcile desired vs sent versions. Queued subscribe/unsubscribe pairs
+        # must never resurrect resolved or evicted tokens on the next socket.
+        size = max(1, self.config.clob_ws_subscribe_batch_size)
+        generation = shard.generation
         try:
             while not self._stop_event.is_set():
-                # 1. Flush any pending unsubscriptions first to keep socket within venue limits
-                unsub_batch: list[str] = []
-                while len(unsub_batch) < self.config.clob_ws_subscribe_batch_size:
-                    try:
-                        unsub_batch.append(shard.pending_unsub.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-                if unsub_batch and initialized:
-                    await safe_send(
-                        ws,
-                        json.dumps(
-                            {
-                                "assets_ids": list(dict.fromkeys(unsub_batch)),
-                                "operation": "unsubscribe",
-                            },
-                            separators=(",", ":"),
-                        ),
-                    )
-
-                # 2. Wait for new subscription tokens and coalesce bursts over 0.25s
-                try:
-                    tok = await asyncio.wait_for(shard.pending_sub.get(), timeout=0.5)
-                except TimeoutError:
-                    continue
-                batch = [tok]
+                await shard.changed.wait()
                 await asyncio.sleep(0.25)
-                while len(batch) < self.config.clob_ws_subscribe_batch_size:
-                    try:
-                        batch.append(shard.pending_sub.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-                new_toks = list(dict.fromkeys(batch))
-                if not new_toks:
-                    continue
-                if not initialized:
-                    msg: dict[str, Any] = {
-                        "assets_ids": new_toks,
-                        "type": "market",
-                        "custom_feature_enabled": True,
-                    }
-                    initialized = True
-                else:
-                    msg = {
-                        "assets_ids": new_toks,
-                        "operation": "subscribe",
-                        "custom_feature_enabled": True,
-                    }
-                await safe_send(ws, json.dumps(msg, separators=(",", ":")))
-                log.debug(
-                    "[%s] Dynamically subscribed %d CLOB tokens (shard_total=%d)",
-                    conn_id,
-                    len(new_toks),
-                    len(shard.tokens),
-                )
-        except asyncio.CancelledError:
-            return
-        except ConnectionClosed:
-            return
+                shard.changed.clear()
+                removed = [t for t, v in shard.wired.items() if shard.tokens.get(t) != v]
+                for i in range(0, len(removed), size):
+                    batch = removed[i : i + size]
+                    await safe_send(
+                        ws, json.dumps({"assets_ids": batch, "operation": "unsubscribe"})
+                    )
+                    for token in batch:
+                        del shard.wired[token]
+                    shard.retired.update(batch)
+                    if self.on_subscription:
+                        self.on_subscription(shard.conn_id, "unsubscribe", tuple(batch))
+                    if self.health:
+                        self.health.connections[shard.conn_id].awaiting.difference_update(batch)
+                        self.health.record("unsubscribe", shard.conn_id, count=len(batch))
+                if len(shard.retired) > 4096:
+                    raise ConnectionError("Rotating shard after subscription churn")
+                added = [(t, v) for t, v in shard.tokens.items() if t not in shard.wired]
+                for i in range(0, len(added), size):
+                    if i:
+                        await asyncio.sleep(0.05)
+                    current = {t: v for t, v in added[i : i + size] if shard.tokens.get(t) == v}
+                    if current:
+                        await self._subscribe(ws, shard, safe_send, current, already_initialized)
+                        already_initialized = True
         except Exception as exc:
-            log.warning("[%s] Dynamic subscribe loop error: %s", conn_id, exc)
+            self._disconnect(shard, generation)
+            if self.health:
+                self.health.record("subscription_failed", shard.conn_id, error=type(exc).__name__)
+            log.warning("[%s] Dynamic subscription failed: %s", shard.conn_id, exc)
+            with contextlib.suppress(Exception):
+                await ws.close(code=1011, reason="subscription failed")
+
+    def _accepts(self, token: str, conn_id: str, generation: int | None) -> bool:
+        owner = self._token_to_shard.get(token)
+        if owner is None:
+            return False
+        shard = self._shards[owner]
+        if shard.conn_id != conn_id:
+            return False
+        if self.catalog.get_clob_token_id(self.catalog.get_position_id_for_clob(token)) != token:
+            return False
+        if generation is None:
+            # Direct frame injection is used only by offline fixtures before run().
+            return not self._running and shard.generation == 0
+        return (
+            shard.connected
+            and generation == shard.generation
+            and shard.wired.get(token) == shard.tokens[token]
+        )
+
+    def _delta_book(
+        self, token: str, conn_id: str, generation: int | None
+    ) -> OrderBookState | None:
+        if not self._accepts(token, conn_id, generation):
+            return None
+        pid = self._book_owner.get(token)
+        state = self._books.get(pid) if pid is not None else None
+        if state is None or state.clob_token_id != token:
+            self.ignored_before_snapshot += 1
+            return None
+        return state
 
     def _get_or_create_book(self, clob_token_id: str) -> OrderBookState:
         pid = self.catalog.get_position_id_for_clob(clob_token_id)
+        if self._book_owner.get(clob_token_id, pid) != pid:
+            self._invalidate([clob_token_id], "remapped")
         state = self._books.get(pid)
+        if state is not None and state.clob_token_id != clob_token_id:
+            self._invalidate([state.clob_token_id], "remapped")
+            state = None
         if state is None:
+            self._book_owner[clob_token_id] = pid
             state = OrderBookState(leg_position_id=pid, clob_token_id=clob_token_id)
             self._books[pid] = state
-            while len(self._books) > self.config.clob_ws_max_tracked_legs:
-                self._books.popitem(last=False)
+            # The subscription LRU is the sole eviction authority.
         else:
             self._books.move_to_end(pid)
         return state
 
-    def _handle_raw_text(self, raw_text: str, recv_ts_ns: int, conn_id: str) -> None:
+    def _handle_raw_text(
+        self, raw_text: str, recv_ts_ns: int, conn_id: str, *, generation: int | None = None
+    ) -> None:
         try:
             payload = _orjson.loads(raw_text) if _orjson is not None else json.loads(raw_text)
-        except ValueError:
+        except ValueError as exc:
+            if generation is not None:
+                raise ConnectionError("Unreadable market frame; continuity unknown") from exc
             return
         self.frames_received += 1
 
@@ -864,9 +1155,9 @@ class ClobMarketListener:
         if isinstance(payload, list):
             for item in payload:
                 if isinstance(item, dict):
-                    self._apply_event_dict(item, recv_ts_ns, conn_id)
+                    self._apply_event_dict(item, recv_ts_ns, conn_id, generation=generation)
         elif isinstance(payload, dict):
-            self._apply_event_dict(payload, recv_ts_ns, conn_id)
+            self._apply_event_dict(payload, recv_ts_ns, conn_id, generation=generation)
 
     @staticmethod
     def _classify_clob_msg_type(payload: Any) -> str:
@@ -897,32 +1188,90 @@ class ClobMarketListener:
         if not isinstance(obj, dict):
             return 0
         raw_ts = obj.get("timestamp")
-        try:
-            return int(raw_ts) if raw_ts is not None else 0
-        except (TypeError, ValueError):
-            return 0
+        if isinstance(raw_ts, str):
+            if not (raw_ts.isascii() and raw_ts.isdigit() and len(raw_ts) <= 13):
+                return 0
+            raw_ts = int(raw_ts)
+        return raw_ts if type(raw_ts) is int and 0 < raw_ts < 10**13 else 0
 
-    def _emit_book_update(self, state: OrderBookState) -> None:
-        if self.on_book_update is None:
+    def _delivery(
+        self, shard: _ClobShard | None, recv_ns: int, exchange_ms: int, *, snapshot: bool = False
+    ) -> bool:
+        if shard is None:  # pre-run, offline injection; cannot attest a quote
+            return False
+        timing = shard.delivery
+        skew_ns = recv_ns - exchange_ms * 1_000_000 if exchange_ms else None
+        (timing.snapshots if snapshot else timing.increments).add(skew_ns)
+        if timing.wait_ns >= MAX_QUEUE_NS:
+            # dequeue() already fenced the socket. This message can't prove recovery.
+            return False
+        if snapshot:
+            # A snapshot may be dated at the last change on a quiet book.
+            return True
+        valid = skew_ns is not None and -FUTURE_TOLERANCE_NS <= skew_ns < MAX_SKEW_NS
+        if self.health:
+            if valid:
+                self.health.delivery_fresh(shard.conn_id, shard.generation)
+            else:
+                reason = (
+                    "missing_timestamp"
+                    if skew_ns is None
+                    else ("late_increment" if skew_ns >= 0 else "future_increment")
+                )
+                self.health.delivery_fault(shard.conn_id, shard.generation, reason)
+        return valid
+
+    def _emit_book_update(
+        self, state: OrderBookState, change: str, values: dict[str, Any], now_ns: int, conn_id: str
+    ) -> None:
+        if self.on_book_update is None and self.on_depth is None:
             return
         book = state.to_leg_book()
+        if change not in ("last_trade_price", "tick_size_change"):
+            pid = state.leg_position_id
+            if book.best_bid is None or book.best_ask is None:
+                self.empty_side_updates += 1
+                self._one_sided.add(pid)
+            elif book.best_bid < book.best_ask and pid in self._one_sided:
+                self.two_sided_recoveries += 1
+                self._one_sided.discard(pid)
+        if self.on_depth:
+            if change == "book":
+                values = {"bids": tuple(state.bids.items()), "asks": tuple(state.asks.items())}
+            self.on_depth(book, change, values, now_ns, conn_id)
+        if self.on_book_update is None or change in ("last_trade_price", "tick_size_change"):
+            return
         self.on_book_update(book)
         comp_pid = self.catalog.get_complement_position_id(state.leg_position_id)
         if comp_pid is not None:
             comp_state = self._books.get(comp_pid)
             if comp_state is None or state.recv_ts_ns > comp_state.recv_ts_ns:
-                self.on_book_update(mirror_leg_book(book, comp_pid))
+                if self.on_mirror_mid is not None:
+                    self.on_mirror_mid(comp_pid, now_ns, mirrored_jump_mid(book))
+                else:
+                    self.on_book_update(mirror_leg_book(book, comp_pid))
 
-    def _apply_event_dict(self, event: dict[str, Any], recv_ts_ns: int, conn_id: str) -> None:
+    def _apply_event_dict(
+        self, event: dict[str, Any], recv_ts_ns: int, conn_id: str, *, generation: int | None = None
+    ) -> None:
+        shard = None
+        if generation is not None:
+            shard = self._shards[int(conn_id.split("-")[-1])]
+            if not shard.connected or generation != shard.generation:
+                return
         exch_ms = self._extract_exchange_ts_ms(event)
         ev_type = str(event.get("event_type") or "").lower()
 
         # 1. Full L2 book snapshot
         if ev_type == "book" or ("bids" in event and "asks" in event and "asset_id" in event):
             clob_id = str(event.get("asset_id") or "")
-            if not clob_id:
+            if not self._accepts(clob_id, conn_id, generation):
+                return
+            if not isinstance(event.get("bids"), list) or not isinstance(event.get("asks"), list):
+                self._invalidate([clob_id], "incomplete_snapshot")
                 return
             state = self._get_or_create_book(clob_id)
+            state.delivery_valid = self._delivery(shard, recv_ts_ns, exch_ms, snapshot=True)
             state.apply_book_snapshot(
                 event.get("bids") or [],
                 event.get("asks") or [],
@@ -930,29 +1279,54 @@ class ClobMarketListener:
                 recv_ts_ns=recv_ts_ns,
                 conn_id=conn_id,
             )
-            self._emit_book_update(state)
+            if self.health:
+                self.health.snapshot(conn_id, clob_id)
+            self._emit_book_update(state, "book", event, recv_ts_ns, conn_id)
             return
 
         # 2. Incremental price_changes array
         if "price_changes" in event and isinstance(event["price_changes"], list):
+            delivery_valid = None
             for ch in event["price_changes"]:
                 if not isinstance(ch, dict):
                     continue
                 clob_id = str(ch.get("asset_id") or "")
                 if not clob_id:
                     continue
-                state = self._get_or_create_book(clob_id)
+                state = self._delta_book(clob_id, conn_id, generation)
+                if not state:
+                    continue
+                side = str(ch.get("side") or "").upper()
+                price = _safe_float(ch.get("price"))
+                if (
+                    side not in ("BUY", "SELL", "BID", "ASK")
+                    or not 0 < (price or 0) < 1
+                    or (size := _safe_float(ch.get("size"))) is None
+                    or size < 0
+                ):
+                    self._invalidate([clob_id], "bad_delta")
+                    continue
+                bid, ask = _safe_float(ch.get("best_bid")), _safe_float(ch.get("best_ask"))
+                if ("best_bid" in ch and (bid is None or not 0 <= bid < 1)) or (
+                    "best_ask" in ch and (ask is None or not 0 < ask <= 1)
+                ):
+                    self._invalidate([clob_id], "bad_delta")
+                    continue
+                # One timestamp per event, possibly many accepted changes.
+                if delivery_valid is None:
+                    delivery_valid = self._delivery(shard, recv_ts_ns, exch_ms)
+                state.delivery_valid = delivery_valid
                 state.apply_price_change(
-                    side=str(ch.get("side") or ""),
-                    price=_safe_float(ch.get("price")),
-                    size=_safe_float(ch.get("size")),
-                    best_bid=_safe_float(ch.get("best_bid")),
-                    best_ask=_safe_float(ch.get("best_ask")),
+                    side=side,
+                    price=price,
+                    size=size,
+                    best_bid=bid,
+                    best_ask=ask,
                     exchange_ts_ms=exch_ms,
                     recv_ts_ns=recv_ts_ns,
                     conn_id=conn_id,
                 )
-                self._emit_book_update(state)
+                self._emit_book_update(state, "price_change", ch, recv_ts_ns, conn_id)
             return
 
         # 3. best_bid_ask event
@@ -962,35 +1336,44 @@ class ClobMarketListener:
             clob_id = str(event.get("asset_id") or "")
             if not clob_id:
                 return
-            state = self._get_or_create_book(clob_id)
+            state = self._delta_book(clob_id, conn_id, generation)
+            if state is None:
+                return
+            bid, ask = _safe_float(event.get("best_bid")), _safe_float(event.get("best_ask"))
+            if bid is None or ask is None or not (0 <= bid < ask <= 1):
+                self._invalidate([clob_id], "bad_bbo")
+                return
+            state.delivery_valid = self._delivery(shard, recv_ts_ns, exch_ms)
             state.apply_best_bid_ask(
-                _safe_float(event.get("best_bid")),
-                _safe_float(event.get("best_ask")),
+                bid,
+                ask,
                 exchange_ts_ms=exch_ms,
                 recv_ts_ns=recv_ts_ns,
                 conn_id=conn_id,
             )
-            self._emit_book_update(state)
+            self._emit_book_update(state, "best_bid_ask", event, recv_ts_ns, conn_id)
             return
 
         # 4. last_trade_price
         if ev_type == "last_trade_price" and "asset_id" in event:
             clob_id = str(event["asset_id"])
             p = _safe_float(event.get("price"))
-            if p is not None and 0.0 < p < 1.0:
-                state = self._get_or_create_book(clob_id)
+            state = self._delta_book(clob_id, conn_id, generation)
+            if state and p is not None and 0.0 < p < 1.0:
                 state.last_trade_price = p
-                state.recv_ts_ns = recv_ts_ns
-                state.dirty = True
+                if self.on_depth:
+                    self._emit_book_update(state, ev_type, event, recv_ts_ns, conn_id)
             return
 
         # 5. tick_size_change
         if ev_type == "tick_size_change" and "asset_id" in event:
             clob_id = str(event["asset_id"])
             ts = _safe_float(event.get("new_tick_size") or event.get("tick_size"))
-            if ts is not None and ts > 0.0:
-                state = self._get_or_create_book(clob_id)
+            state = self._delta_book(clob_id, conn_id, generation)
+            if state and ts is not None and ts > 0.0:
                 state.tick_size = ts
+                if self.on_depth:
+                    self._emit_book_update(state, ev_type, event, recv_ts_ns, conn_id)
             return
 
         # 6. market_resolved: notify callback first (so caller can capture final snapshot),

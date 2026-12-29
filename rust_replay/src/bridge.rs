@@ -17,6 +17,7 @@ pub struct PhysicsResult {
     pub has_unmodeled_se: bool,
     pub has_same_game: bool,
     pub model_tag: String,
+    pub diagnostics: Option<Value>,
     pub corr_bytes: Vec<u8>,
 }
 
@@ -29,12 +30,14 @@ struct MetaResp {
 #[derive(Deserialize)]
 struct PriceResp {
     fair_p: f64,
+    fair_bits: u64,
     ind_p: f64,
     rho: f64,
     contra: bool,
     unmod: bool,
     has_se: bool,
     tags: String,
+    diagnostics: Option<Value>,
     #[serde(default)]
     corr_b64: String,
 }
@@ -42,6 +45,7 @@ struct PriceResp {
 #[derive(Deserialize)]
 struct MarkResp {
     mark: Option<f64>,
+    bits: Option<u64>,
 }
 
 /// Cache key for exact same-game physics memoization once a 120s soccer calibration bucket is frozen.
@@ -67,6 +71,7 @@ pub struct PhysicsBridge {
     /// (once calibrated, Python's `Soccer4DCalibrator` returns the frozen model for that bucket!).
     calibrated_buckets: FxHashSet<(u8, String, i64)>,
     phys_cache: FxHashMap<PhysCacheKey, PhysicsResult>,
+    pub study: bool,
     pub meta_calls: u64,
     pub price_calls: u64,
     pub price_cache_hits: u64,
@@ -97,10 +102,35 @@ impl PhysicsBridge {
             pending_evict_meta: Vec::new(),
             calibrated_buckets: FxHashSet::default(),
             phys_cache: FxHashMap::default(),
+            study: false,
             meta_calls: 0,
             price_calls: 0,
             price_cache_hits: 0,
         }
+    }
+
+    /// H60 receives a self-contained ticket, never a continuously updated catalog.
+    #[cfg(feature = "journal-audit")]
+    pub fn ticket(&mut self, legs: &[&RawLegMeta]) -> Vec<(String, String)> {
+        self.py_book_ver.clear();
+        self.phys_cache.clear();
+        self.calibrated_buckets.clear();
+        let raw = self.rpc_line(&json!({"op": "ticket", "legs": legs}));
+        serde_json::from_str(raw).expect("invalid ticket match keys")
+    }
+
+    pub fn invalidate_books(&mut self, pids: Option<&[String]>) {
+        // Force a fresh price RPC even for identical leg probabilities and bucket.
+        self.phys_cache.clear();
+        self.calibrated_buckets.clear();
+        if let Some(ids) = pids {
+            for pid in ids {
+                self.py_book_ver.remove(pid.as_str());
+            }
+        } else {
+            self.py_book_ver.clear();
+        }
+        assert_eq!(self.rpc_line(&json!({"op": "gap", "pids": pids})), "{}");
     }
 
     pub fn queue_evict_meta(&mut self, pid: String) {
@@ -178,7 +208,8 @@ impl PhysicsBridge {
                                 b.microprice,
                                 b.bid_depth_100,
                                 b.ask_depth_100,
-                                b.recv_ts_ns
+                                b.recv_ts_ns,
+                                b.ws_verified_ns
                             ]));
                         } else {
                             updates.push(json!([pid, null, null, null, null, null, 0.0, 0.0, -1]));
@@ -208,6 +239,9 @@ impl PhysicsBridge {
         let mode_emp = mode == "empirical";
         let use_books = !mode_emp && needs_soccer_books;
         let bucket = now_ns / 120_000_000_000;
+        // A sibling can move or age out with unchanged ticket legs.
+        let dynamic = use_books && (matches!(mode, "s3" | "s4" | "s5")
+            || leg_ids.iter().any(|pid| books.peek(pid.as_str()).is_some_and(|b| b.ws_verified_ns.is_some())));
         let all_calibrated = !use_books
             || match_keys
                 .iter()
@@ -226,7 +260,7 @@ impl PhysicsBridge {
                 .collect(),
         };
 
-        if all_calibrated {
+        if !dynamic && all_calibrated {
             if let Some(hit) = self.phys_cache.get(&key) {
                 self.price_cache_hits += 1;
                 return hit.clone();
@@ -262,13 +296,16 @@ impl PhysicsBridge {
             Vec::new()
         };
         let out = PhysicsResult {
-            fair_prob: resp.fair_p,
+            // Preserve Python IEEE-754 values in study traces. Legacy control
+            // keeps the historical serde_json decimal conversion.
+            fair_prob: if self.study { f64::from_bits(resp.fair_bits) } else { resp.fair_p },
             independent_prob: resp.ind_p,
             max_abs_rho: resp.rho,
             has_contradiction: resp.contra,
             has_unmodeled_se: resp.unmod,
             has_same_game: resp.has_se,
             model_tag: resp.tags,
+            diagnostics: resp.diagnostics,
             corr_bytes,
         };
         if use_books {
@@ -279,7 +316,9 @@ impl PhysicsBridge {
         if self.phys_cache.len() > 200_000 {
             self.phys_cache.clear();
         }
-        self.phys_cache.insert(key, out.clone());
+        if !dynamic {
+            self.phys_cache.insert(key, out.clone());
+        }
         out
     }
 
@@ -314,7 +353,7 @@ impl PhysicsBridge {
         });
         let raw = self.rpc_line(&req);
         let resp: MarkResp = serde_json::from_str(raw).expect("parse MarkResp");
-        resp.mark
+        if self.study { resp.bits.map(f64::from_bits) } else { resp.mark }
     }
 
     pub fn close(mut self) {

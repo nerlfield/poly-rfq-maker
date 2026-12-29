@@ -1,0 +1,33 @@
+[Unit]
+Description=S0-H60 paper monitor (read-only inputs)
+After=poly-rfq-paper.service
+RequiresMountsFor=@ROOT@
+
+[Service]
+User=@USER@
+WorkingDirectory=@BUILD@
+ExecStartPre=/usr/bin/sha256sum --quiet -c sources.sha256
+ExecStart=@ROOT@/.venv/bin/python -B @BUILD@/scripts/monitor_journal_paper.py --repo @ROOT@ --require-rust
+Restart=always
+RestartSec=15s
+Nice=12
+CPUWeight=20
+IOWeight=20
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@/data/phase6
+InaccessiblePaths=-@ROOT@/.env.clob -@ROOT@/.env
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+Environment=OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+
+[Install]
+WantedBy=multi-user.target

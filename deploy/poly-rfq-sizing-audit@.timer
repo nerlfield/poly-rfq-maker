@@ -1,0 +1,8 @@
+[Unit]
+Description=Hourly evidence check for simulated S0-H60 %i
+[Timer]
+OnActiveSec=8min
+OnUnitInactiveSec=60min
+RandomizedDelaySec=8min
+[Install]
+WantedBy=timers.target

@@ -100,7 +100,11 @@ class PricingConfig:
     reject_unmodeled_same_game: bool = False
 
 
-def configure_desk_pricing(cfg: PricingConfig) -> None:
+DESK_BOOK_AGE_MS = 60_000
+LEGACY_BOOK_AGE_MS = 15_000
+
+
+def configure_desk_pricing(cfg: PricingConfig, *, legacy_15s: bool = False) -> None:
     """Use the same M7 settings in the streaming desk and recorded replay."""
     cfg.use_physics_m7 = True
     cfg.reject_live_sports = True
@@ -108,7 +112,7 @@ def configure_desk_pricing(cfg: PricingConfig) -> None:
     cfg.trailing_jump_window_s = 180.0
     cfg.reject_unmodeled_same_game = True
     cfg.max_leg_stale_ms_live_sports = 15_000.0
-    cfg.max_leg_stale_ms_default = 15_000.0
+    cfg.max_leg_stale_ms_default = LEGACY_BOOK_AGE_MS if legacy_15s else DESK_BOOK_AGE_MS
 
 
 @dataclass(slots=True)

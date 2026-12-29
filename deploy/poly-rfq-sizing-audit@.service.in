@@ -1,0 +1,23 @@
+[Unit]
+Description=Check S0-H60 %i against Parquet with Python and Rust
+[Service]
+Type=oneshot
+WorkingDirectory=@BUILD@
+ExecStartPre=/usr/bin/sha256sum --quiet -c sources.sha256
+ExecStart=@ROOT@/.venv/bin/python -B scripts/sizing_paper.py audit %i --repo @ROOT@
+TimeoutStartSec=90min
+Nice=14
+CPUWeight=15
+IOWeight=15
+MemoryMax=1800M
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@/data/sizing-audits-v1/%i
+InaccessiblePaths=-@ROOT@/.env -@ROOT@/.env.clob
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+UnsetEnvironment=PYTHONPATH

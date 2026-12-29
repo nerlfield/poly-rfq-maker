@@ -262,9 +262,15 @@ async def test_rfq_ws_auth_ping_pong_dedup_and_reconnect() -> None:
             if len(received_reqs) >= 2:
                 done.set()
 
+        from poly_rfq.feeds.health import FeedHealth
+
+        gaps = []
+        health = FeedHealth("local-rfq")
         listener = CombosRFQListener(
             cfg,
             creds,
+            health=health,
+            on_gap=gaps.append,
             on_rfq_request=on_req,
             on_rfq_trade=received_trades.append,
         )
@@ -274,6 +280,11 @@ async def test_rfq_ws_auth_ping_pong_dedup_and_reconnect() -> None:
         await asyncio.wait_for(task, timeout=3.0)
 
     assert pong_received.is_set()
+    restored = [row for row in health.events if row["event"] == "authenticated"]
+    assert len(restored) >= 2 and restored[1]["gap_ms"] >= 0
+    assert any(row.get("close_code") == 1011 for row in health.events)
+    assert "c2VjcmV0" not in str(health.events)
+    assert len(gaps) == 1
     assert conn_attempts >= 2
     assert [r.rfq_id for r in received_reqs] == ["rfq-1", "rfq-2"]
     assert received_reqs[0].submission_deadline_ms == 1760000000400
@@ -360,19 +371,25 @@ async def test_clob_ws_book_vwap_mapping_and_nan_guard() -> None:
     async with websockets.serve(clob_handler, "127.0.0.1", 0) as server:
         port = server.sockets[0].getsockname()[1]
         cfg = FeedsConfig(clob_ws_url=f"ws://127.0.0.1:{port}", clob_ws_ping_interval_s=5.0)
+        from poly_rfq.feeds.health import FeedHealth
+
+        health = FeedHealth("local-clob")
         listener = ClobMarketListener(
             cfg,
             catalog,
+            health=health,
             on_raw_message=lambda s, c, t, p, r, e, rfq: raw_frames.append((s, t)),
             on_book_update=lambda _b: got_book.set(),
         )
         listener.request_subscribe_position_ids(["pos_v3_1"])
         task = asyncio.create_task(listener.run())
         await asyncio.wait_for(got_book.wait(), timeout=3.0)
+        book = listener.get_leg_book("pos_v3_1")
         listener.stop()
         await asyncio.wait_for(task, timeout=3.0)
 
-    book = listener.get_leg_book("pos_v3_1")
+    assert any(row["event"] == "snapshots_complete" for row in health.events)
+    assert listener.get_leg_book("pos_v3_1") is None
     assert book is not None
     assert book.best_bid == pytest.approx(0.49)
     assert book.best_ask == pytest.approx(0.51)
