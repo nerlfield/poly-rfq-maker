@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "journal-audit", derive(Deserialize, Serialize))]
 pub struct RawLegMeta {
     pub leg_position_id: String,
     pub leg_condition_id: String,
@@ -35,6 +36,7 @@ pub struct CatalogEntry {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "journal-audit", derive(Deserialize))]
 pub struct LegBook {
     pub leg_position_id: String,
     pub best_bid: Option<f64>,
@@ -46,6 +48,8 @@ pub struct LegBook {
     pub ask_depth_100: f64,
     pub recv_ts_ns: i64,
     pub observed_ts_ns: i64,
+    pub ws_verified_ns: Option<i64>,
+    #[cfg_attr(feature = "journal-audit", serde(default))]
     pub ver: u64,
 }
 
@@ -60,6 +64,9 @@ pub struct RfqRequest {
     pub is_notional: bool,
     pub requested_value_e6: i64,
     pub submission_deadline_ms: i64,
+    pub observed_jump_3m: Option<f64>,
+    pub jump_history_complete: Option<bool>,
+    pub ws_healthy: Option<bool>,
     pub recv_ts_ns: i64,
 }
 
@@ -91,7 +98,15 @@ pub struct Settlement {
 }
 
 #[derive(Clone, Debug)]
+pub enum FeedGap {
+    Book(Vec<String>),
+    Rfq,
+    Session,
+}
+
+#[derive(Clone, Debug)]
 pub enum DeskEvent {
+    FeedGap(FeedGap),
     Settlement(Settlement),
     LegMeta(RawLegMeta),
     LegBook(LegBook),
@@ -102,6 +117,7 @@ pub enum DeskEvent {
 impl DeskEvent {
     pub fn kind_name(&self) -> &'static str {
         match self {
+            DeskEvent::FeedGap(_) => "FeedGap",
             DeskEvent::Settlement(_) => "Settlement",
             DeskEvent::LegMeta(_) => "LegMeta",
             DeskEvent::LegBook(_) => "LegBook",
@@ -155,6 +171,7 @@ pub fn mirror_leg_book(book: &LegBook, target_position_id: String) -> LegBook {
         ask_depth_100: book.bid_depth_100,
         recv_ts_ns: book.recv_ts_ns,
         observed_ts_ns: book.observed_ts_ns,
+        ws_verified_ns: book.ws_verified_ns,
         ver: 0,
     }
 }

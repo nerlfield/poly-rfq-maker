@@ -49,10 +49,12 @@ RUST_BIN = ROOT / "rust_replay" / "target" / "release" / "rust_replay"
 BRIDGE_SCRIPT = ROOT / "scripts" / "physics_bridge.py"
 
 
-def _hydrate_tracker(exp: dict[str, Any]) -> StrategyTracker:
+def _hydrate_tracker(exp: dict[str, Any], *, scenario=None) -> StrategyTracker:
     """Hydrate a Rust `TrackerExport` into a Python StrategyTracker/AnalysisDesk for exact summary_dict()."""
     key = exp["key"]
-    if not exp["is_sweep"] and key in SCENARIOS:
+    if scenario is not None:
+        trk = AnalysisDesk(key, scenario=scenario)
+    elif not exp["is_sweep"] and key in SCENARIOS:
         trk: StrategyTracker = make_desk(key)
     else:
         trk = StrategyTracker(
@@ -126,7 +128,7 @@ def _analysis_result_from_export(exp: dict[str, Any], trk: AnalysisDesk) -> dict
         "summary": trk.summary_dict(),
         "pending": n_pending,
         "outbid": n_outbid,
-        "timed_out": c["expired"] - n_outbid,
+        "timed_out": c["expired"] - n_outbid - c.get("uncertain_expired", 0),
         "outbid_gaps": trk.outbid_gaps,
         "trades": trk.trade_count,
         "raw_settled": trk.raw_settled,
@@ -306,6 +308,9 @@ def run_rust_analysis(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fair-value-study", action="store_true",
+                        help="Run the isolated control and six guarded research portfolios")
+    parser.add_argument("--study-dir", type=Path, default=ROOT / "reports/fair_value_study")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data/live")
     parser.add_argument("--out", type=Path, default=ROOT / "reports/desk_backtest.json")
     parser.add_argument("--sweeps-out", type=Path, default=ROOT / "reports/desk_sweeps.json")
@@ -322,6 +327,14 @@ def main() -> None:
         if args.until.tzinfo is None:
             parser.error("--until requires an explicit timezone")
         end_ns = int(args.until.timestamp() * 1e6) * 1000 - 1
+
+    if args.fair_value_study:
+        from scripts.fair_value_study import run_study
+
+        if args.no_bot_filter or args.split_workers or args.work_dir:
+            parser.error("Study uses the published requester filter and independent clean passes")
+        run_study(args.data_dir, args.study_dir, end_ns=end_ns)
+        return
 
     t0 = time.perf_counter()
     result, sweeps = run_rust_analysis(

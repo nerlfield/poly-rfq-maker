@@ -10,6 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "journal-audit", derive(serde::Deserialize, Serialize))]
 pub struct StrategySpec {
     pub key: String,
     pub label: String,
@@ -19,6 +20,7 @@ pub struct StrategySpec {
     pub reject_unmodeled_se: bool,
     pub reject_live_toxicity: bool,
     pub max_trailing_jump: f64,
+    pub expiry_buffer_ns: i64,
     pub base_edge: f64,
     pub cross_game_base_edge: f64,
     pub same_game_corr_charge: f64,
@@ -27,10 +29,12 @@ pub struct StrategySpec {
     pub max_match_risk: f64,
     pub max_leg_risk: f64,
     pub max_single_coll: f64,
+    pub max_parlay_coll: Option<i64>, // gross dollars across pending and open, both directions
     pub is_sweep: bool,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "journal-audit", derive(serde::Deserialize, Serialize))]
 struct PendingQuote {
     quote_id: String,
     rfq_id: String,
@@ -48,12 +52,14 @@ struct PendingQuote {
     exp_edge: f64,
     created_ts_ns: i64,
     expires_ts_ns: i64,
+    confirmation_uncertain: bool,
     l_map: Vec<(String, f64)>,
     m_map: Vec<(String, f64)>,
     explanation: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "journal-audit", derive(serde::Deserialize))]
 pub struct FillRecord {
     pub fill_id: String,
     pub quote_id: String,
@@ -155,6 +161,7 @@ fn update_map(map: &mut FxHashMap<String, f64>, key: &str, delta: f64) {
     }
 }
 
+#[cfg_attr(feature = "journal-audit", derive(serde::Deserialize, Serialize))]
 pub struct StrategyTracker {
     pub spec: StrategySpec,
     quote_ttl_ns: i64,
@@ -194,8 +201,9 @@ pub struct StrategyTracker {
     pub c_quoted: u64,
     pub c_rejected: u64,
     pub c_expired: u64,
+    uncertain_expired: u64,
     pub c_executed: u64,
-    pub rejects: FxHashMap<&'static str, u64>,
+    pub rejects: FxHashMap<String, u64>,
     pub ra_widened: u64,
     pub ra_skewed: u64,
     pub ra_sized_down: u64,
@@ -223,10 +231,21 @@ impl StrategyTracker {
     pub fn new(spec: StrategySpec) -> Self {
         let init = spec.initial_cash;
         let jump_thr = spec.max_trailing_jump;
+        let (quote_ttl_ns, pending_reserve_weight) = match spec.key.as_str() {
+            name if name.starts_with("s0-h60-cap") => {
+                let p = crate::s0::profile();
+                (p.quote_ttl_s * 1_000_000_000, p.pending_reserve_weight)
+            }
+            "s0-h60" | "s0" | "s1" | "s2" | "s3" | "s4" | "s5" => {
+                let p = crate::s0::profile();
+                (p.quote_ttl_s * 1_000_000_000, p.pending_reserve_weight)
+            }
+            _ => (25_000_000_000, 0.15),
+        };
         Self {
             spec,
-            quote_ttl_ns: 25_000_000_000,
-            pending_reserve_weight: 0.15,
+            quote_ttl_ns,
+            pending_reserve_weight,
             max_trailing_jump: jump_thr,
             cash: init,
             realized_pnl: 0.0,
@@ -256,6 +275,7 @@ impl StrategyTracker {
             c_quoted: 0,
             c_rejected: 0,
             c_expired: 0,
+            uncertain_expired: 0,
             c_executed: 0,
             rejects: FxHashMap::default(),
             ra_widened: 0,
@@ -294,7 +314,11 @@ impl StrategyTracker {
     #[inline]
     fn record_reject(&mut self, reason: &'static str) {
         self.c_rejected += 1;
-        *self.rejects.entry(reason).or_insert(0) += 1;
+        if let Some(count) = self.rejects.get_mut(reason) {
+            *count += 1;
+        } else {
+            self.rejects.insert(reason.to_owned(), 1);
+        }
     }
 
     #[inline]
@@ -340,6 +364,15 @@ impl StrategyTracker {
         Some(pq)
     }
 
+    pub fn mark_confirmation_gap(&mut self, now_ns: i64) {
+        self.expire_pending(now_ns);
+        for pq in self.pending.values_mut() {
+            if pq.created_ts_ns <= now_ns {
+                pq.confirmation_uncertain = true;
+            }
+        }
+    }
+
     pub fn expire_pending(&mut self, now_ns: i64) {
         if self.pending.is_empty() || (self.next_expire_ns != 0 && now_ns < self.next_expire_ns) {
             return;
@@ -348,6 +381,9 @@ impl StrategyTracker {
             if pq.expires_ts_ns > now_ns {
                 self.next_expire_ns = pq.expires_ts_ns;
                 return;
+            }
+            if pq.confirmation_uncertain {
+                self.uncertain_expired += 1;
             }
             let qid_owned = qid.clone();
             self.remove_pending(&qid_owned);
@@ -444,7 +480,28 @@ impl StrategyTracker {
                     None,
                 );
             }
-            let max_j = jumps.iter().copied().fold(0.0_f64, f64::max);
+            if self.spec.expiry_buffer_ns > 0 && metas.iter().any(|m| {
+                m.category == "sports"
+                    && now_ns + self.quote_ttl_ns + self.spec.expiry_buffer_ns
+                        > m.end_ts_ms.saturating_mul(1_000_000)
+            }) {
+                self.record_reject("PRE_KICKOFF_CUTOFF");
+                return (QuoteOutcome {
+                    reason: "PRE_KICKOFF_CUTOFF",
+                    fair_p: 0.0,
+                    quote_p: 0.0,
+                    shares: 0.0,
+                    corr_bytes: Vec::new(),
+                }, None);
+            }
+            if self.max_trailing_jump > 0.0 && req.jump_history_complete == Some(false) {
+                self.record_reject("INCOMPLETE_JUMP_HISTORY");
+                return (QuoteOutcome {
+                    reason: "INCOMPLETE_JUMP_HISTORY", fair_p: 0.0, quote_p: 0.0,
+                    shares: 0.0, corr_bytes: Vec::new(),
+                }, None);
+            }
+            let max_j = req.observed_jump_3m.unwrap_or_else(|| jumps.iter().copied().fold(0.0_f64, f64::max));
             if self.max_trailing_jump > 0.0 && max_j >= self.max_trailing_jump - 1e-12 {
                 self.record_reject("FAST_JUMP_TOXICITY");
                 return (
@@ -488,6 +545,7 @@ impl StrategyTracker {
                 has_unmodeled_se: false,
                 has_same_game: se_flag,
                 model_tag: "naive".to_string(),
+                diagnostics: None,
                 corr_bytes: Vec::new(),
             }
         } else if !has_se_raw {
@@ -511,6 +569,7 @@ impl StrategyTracker {
                 has_unmodeled_se: false,
                 has_same_game: false,
                 model_tag: "indep".to_string(),
+                diagnostics: None,
                 corr_bytes,
             }
         } else if let Some(pre) = precomputed {
@@ -698,8 +757,23 @@ impl StrategyTracker {
             .min(rem_leg)
             .min(rem_mk)
             .max(0.0);
+        let mut budget = float_to_e6(max_coll, RoundMode::Floor);
+        if let Some(limit) = self.spec.max_parlay_coll {
+            // Journal tickets contain distinct leg IDs. Neither the direction nor
+            // the requester changes the gross budget of this unordered parlay.
+            let same = |ids: &[String]| {
+                ids.len() == req.leg_position_ids.len()
+                    && ids.iter().all(|id| req.leg_position_ids.contains(id))
+            };
+            let reserved: i64 = self.pending.values().filter(|q| same(&q.leg_ids))
+                .map(|q| float_to_e6(q.coll, RoundMode::Nearest)).sum();
+            let held: i64 = self.open_indices.iter().map(|&i| &self.all_fills[i])
+                .filter(|f| same(&f.leg_ids))
+                .map(|f| float_to_e6(f.coll, RoundMode::Nearest)).sum();
+            budget = budget.min((limit * SCALE - reserved - held).max(0));
+        }
         let max_size_e6 =
-            (((float_to_e6(max_coll, RoundMode::Floor) as i128) * (SCALE as i128)) / (unit_cost_e6 as i128)) as i64;
+            (((budget as i128) * (SCALE as i128)) / (unit_cost_e6 as i128)) as i64;
         if max_size_e6 < 5 * SCALE {
             self.ra_risk_rejected += 1;
             self.record_reject("RISK_OR_CAPITAL_LIMIT");
@@ -773,6 +847,7 @@ impl StrategyTracker {
             exp_edge,
             created_ts_ns: now_ns,
             expires_ts_ns: exp_ts,
+            confirmation_uncertain: false,
             l_map: l_map.clone(),
             m_map: m_map.clone(),
             explanation: expl,
@@ -1125,13 +1200,12 @@ impl StrategyTracker {
         counts.insert("quoted".to_string(), self.c_quoted);
         counts.insert("rejected".to_string(), self.c_rejected);
         counts.insert("expired".to_string(), self.c_expired);
+        if self.uncertain_expired > 0 {
+            counts.insert("uncertain_expired".to_string(), self.uncertain_expired);
+        }
         counts.insert("executed".to_string(), self.c_executed);
 
-        let rejects: FxHashMap<String, u64> = self
-            .rejects
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let rejects = self.rejects;
 
         let mut risk_actions = FxHashMap::default();
         risk_actions.insert("widened".to_string(), self.ra_widened);
@@ -1228,6 +1302,10 @@ impl Trace {
         self.hasher.update(b"|");
         self.hasher.update(out.reason.as_bytes());
         self.hasher.update(b"\n");
+        // Include pre-quote fair values even when price bounds or risk reject.
+        if desk.spec.expiry_buffer_ns > 0 && out.reason != "QUOTED" {
+            self.hasher.update(out.fair_p.to_bits().to_le_bytes());
+        }
         if out.reason == "QUOTED" {
             self.quotes += 1;
             self.hasher.update(ts.to_le_bytes());
@@ -1266,6 +1344,7 @@ pub fn build_all_specs(include_sweeps: bool, primary_only: bool, worker_group: &
         label: label.to_string(),
         mode: "m7".to_string(),
         cal_id: 0,
+        expiry_buffer_ns: 0,
         corr_shock: 0.0,
         reject_unmodeled_se: true,
         reject_live_toxicity: true,
@@ -1278,6 +1357,7 @@ pub fn build_all_specs(include_sweeps: bool, primary_only: bool, worker_group: &
         max_match_risk: 3_000.0,
         max_leg_risk: 1_500.0,
         max_single_coll: 500.0,
+        max_parlay_coll: None,
         is_sweep: false,
     };
 

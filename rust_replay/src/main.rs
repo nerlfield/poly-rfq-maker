@@ -4,6 +4,7 @@ mod fixed_point;
 mod jump_window;
 mod lru;
 mod parquet_stream;
+mod s0;
 mod tracker;
 mod types;
 
@@ -15,13 +16,13 @@ use crate::parquet_stream::DeskEventStream;
 use crate::tracker::{build_all_specs, QuoteOutcome, StrategyTracker, Trace, TracePrefix, TrackerExport};
 use crate::types::{
     bounded_book_mid, mirror_leg_book, precompute_book_entry, BookPrecheck, CatalogEntry,
-    DeskEvent, LegBook, Settlement,
+    DeskEvent, FeedGap, LegBook, Settlement,
 };
 use clap::Parser;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -48,9 +49,19 @@ struct Args {
     tamper_cut_ns: Option<i64>,
     #[arg(long, default_value_t = false)]
     no_bot_filter: bool,
+    /// Require H60 observations, even for input with no WS columns.
+    #[arg(long, default_value_t = false)]
+    require_ws_health: bool,
     /// Optional worker split ("all", "a", "b") to run independent scenario groups across cores.
     #[arg(long, default_value = "all")]
     worker_group: String,
+    /// Research only. Select the published control, all six desks, or one desk.
+    #[arg(long, value_parser = ["control", "all", "s0", "s1", "s2", "s3", "s4", "s5"])]
+    study: Option<String>,
+    #[arg(long)]
+    observations: Option<PathBuf>,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    study_shock: f64,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +76,8 @@ struct RunOutput {
     changed: FxHashMap<String, u64>,
     check_end_ns: i64,
     prefix: TracePrefix,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    study_prefixes: Vec<TracePrefix>,
     exposure: Vec<(i64, f64, f64, f64, f64)>,
     trackers: Vec<TrackerExport>,
     stats: BridgeStats,
@@ -196,11 +209,36 @@ fn main() {
     let cut_ns = tamper_cut.unwrap_or((start_ns + args.end_ns) / 2);
 
     let is_primary_worker = args.worker_group != "b";
-    let specs = build_all_specs(args.include_sweeps, tamper_cut.is_some(), &args.worker_group);
+    let study = args.study.as_deref();
+    let research = study.is_some() && study != Some("control");
+    let specs = if research {
+        let labels = ["M7 guarded", "Exact", "Score grid", "Market fit", "Replication", "Hybrid"];
+        labels.iter().enumerate().filter_map(|(i, label)| {
+            let key = format!("s{i}");
+            if study != Some("all") && study != Some(key.as_str()) {
+                return None;
+            }
+            let mut spec = build_all_specs(false, true, "all").remove(0);
+            spec.key = key.clone();
+            spec.label = label.to_string();
+            spec.mode = if i == 0 { "m7".to_string() } else { key };
+            spec.cal_id = i as u8;
+            spec.corr_shock = args.study_shock;
+            s0::profile().configure(&mut spec);
+            Some(spec)
+        }).collect()
+    } else {
+        build_all_specs(args.include_sweeps, tamper_cut.is_some() || study.is_some(), &args.worker_group)
+    };
+    let mut extra_traces: Vec<_> = (1..specs.len()).filter(|_| research)
+        .map(|_| Trace::new(cut_ns)).collect();
+    let mut observations = args.observations.as_ref()
+        .map(|p| BufWriter::new(File::create(p).expect("create observations")));
     let mut trackers: Vec<StrategyTracker> = specs.into_iter().map(StrategyTracker::new).collect();
     let mut trace = Trace::new(cut_ns);
     let mut bridge = PhysicsBridge::spawn(&args.python, &args.bridge_script);
 
+    bridge.study = research;
     let mut bot_filter = if args.no_bot_filter {
         None
     } else {
@@ -221,7 +259,7 @@ fn main() {
     let mut changed_counts: FxHashMap<String, u64> = FxHashMap::default();
 
     const LIVE_STALE_NS: i64 = 15_000_000_000;
-    const DEFAULT_STALE_NS: i64 = 15_000_000_000;
+    const H60_STALE_NS: i64 = 60_000_000_000;
     const JUMP_WINDOW_NS: i64 = 180_000_000_000;
 
     let mut now: i64 = 0;
@@ -245,6 +283,7 @@ fn main() {
                     .entry(event.kind_name().to_string())
                     .or_insert(0) += 1;
                 match &mut event {
+                    DeskEvent::FeedGap(_) => {}
                     DeskEvent::LegBook(b) => {
                         b.best_bid = Some(0.98);
                         b.best_ask = Some(0.99);
@@ -272,6 +311,30 @@ fn main() {
         }
 
         match event {
+            DeskEvent::FeedGap(gap) => {
+                if matches!(gap, FeedGap::Rfq | FeedGap::Session) {
+                    for tracker in &mut trackers {
+                        tracker.mark_confirmation_gap(now);
+                    }
+                }
+                match gap {
+                    FeedGap::Rfq => {}
+                    FeedGap::Session => {
+                        books = LruMap::with_capacity(250_000);
+                        book_cache.clear();
+                        jumps = ReplayJumpTracker::new(1e-4, 180.0, 250_000);
+                        bridge.invalidate_books(None);
+                    }
+                    FeedGap::Book(pids) => {
+                        for pid in &pids {
+                            books.remove(pid.as_str());
+                            book_cache.remove(pid.as_str());
+                            jumps.invalidate(pid);
+                        }
+                        bridge.invalidate_books(Some(&pids));
+                    }
+                }
+            }
             DeskEvent::RfqRequest(req) => {
                 assert_eq!(req.recv_ts_ns, now, "Decision clock != RFQ_REQUEST receipt");
                 if seen_requests.contains_key(req.rfq_id.as_str()) {
@@ -329,11 +392,15 @@ fn main() {
                         let now_ms = now / 1_000_000;
                         let is_live_sports = meta.category == "sports"
                             && (meta.is_live || (meta.end_ts_ms > 0 && now_ms >= meta.end_ts_ms));
-                        let max_stale = if is_live_sports {
-                            LIVE_STALE_NS
-                        } else {
-                            DEFAULT_STALE_NS
-                        };
+                        // Legacy captures have neither field. Never infer a healthy
+                        // shard from recent depth, or carry a prior RFQ's proof forward.
+                        let proof = books.peek(pid.as_str()).unwrap().ws_verified_ns;
+                        let h60 = args.require_ws_health || req.ws_healthy.is_some() || proof.is_some();
+                        if h60 && (req.ws_healthy != Some(true) || proof != Some(now)) {
+                            reject = "UNHEALTHY_LEG_WS";
+                            break;
+                        }
+                        let max_stale = if h60 && !is_live_sports { H60_STALE_NS } else { LIVE_STALE_NS };
                         if (now - entry.recv_ts_ns) > max_stale {
                             reject = "STALE_LEG";
                             break;
@@ -371,6 +438,9 @@ fn main() {
                         shares: 0.0,
                         corr_bytes: Vec::new(),
                     };
+                    for (tr, desk) in extra_traces.iter_mut().zip(&trackers[1..]) {
+                        tr.observe(now, &req.rfq_id, &dummy_out, desk);
+                    }
                     if is_primary_worker {
                         trace.observe(now, &req.rfq_id, &dummy_out, &trackers[0]);
                     }
@@ -387,6 +457,43 @@ fn main() {
                 let ind_prob: f64 = probs.iter().map(|&p| p.max(1e-4).min(1.0 - 1e-4)).product();
                 let need_corr = is_primary_worker && now <= cut_ns;
 
+                if research {
+                    let mut prices = Vec::new();
+                    for (desk, tr) in trackers.iter_mut()
+                        .zip(std::iter::once(&mut trace).chain(extra_traces.iter_mut()))
+                    {
+                        let started = Instant::now();
+                        let (out, phys) = desk.evaluate_rfq(
+                            &req, &metas, &probs, &spreads, &jump_vals, has_se_raw, ind_prob,
+                            None, &mut bridge, &match_legs, &books, now, need_corr,
+                        );
+                        let elapsed = started.elapsed().as_nanos() as u64;
+                        tr.observe(now, &req.rfq_id, &out, desk);
+                        if observations.is_some() {
+                            if let Some(p) = phys {
+                                prices.push(serde_json::json!([
+                                    p.fair_prob, p.model_tag, out.reason, elapsed, p.diagnostics
+                                ]));
+                            }
+                        }
+                    }
+                    if !prices.is_empty() {
+                        assert_eq!(prices.len(), trackers.len(), "inconsistent study guards");
+                        let row = serde_json::json!({
+                            "ts": now, "id": req.rfq_id, "legs": req.leg_position_ids,
+                            "buy": req.is_buy, "prices": prices, "condition": req.condition_id,
+                            "markets": metas.iter().map(|m| &raw_meta_cache[&m.leg_position_id].subtype).collect::<Vec<_>>(),
+                            "matches": metas.iter().map(|m| &m.match_key).collect::<Vec<_>>(),
+                            "soccer": metas.iter().map(|m| m.sport == "soccer").collect::<Vec<_>>(),
+                            "kickoff": metas.iter().filter(|m| m.category == "sports").map(|m| m.end_ts_ms).min(),
+                            "spread": spreads.iter().copied().fold(0.0_f64, f64::max),
+                        });
+                        let sink = observations.as_mut().unwrap();
+                        serde_json::to_writer(&mut *sink, &row).expect("write observation");
+                        writeln!(sink).expect("write newline");
+                    }
+                    continue;
+                }
                 let (out0, phys0) = trackers[0].evaluate_rfq(
                     &req,
                     &metas,
@@ -444,7 +551,9 @@ fn main() {
                     continue;
                 }
                 if let Some(prev) = books.peek(pid.as_str()) {
-                    if book.recv_ts_ns <= prev.recv_ts_ns {
+                    // Quiet markets can be reverified without a new depth change.
+                    if book.recv_ts_ns < prev.recv_ts_ns || (book.recv_ts_ns == prev.recv_ts_ns
+                        && book.ws_verified_ns.is_none()) {
                         continue;
                     }
                 }
@@ -677,7 +786,11 @@ fn main() {
     let prefix = trace.into_prefix();
     let exported: Vec<TrackerExport> = trackers.into_iter().map(|t| t.export()).collect();
 
+    if let Some(mut sink) = observations {
+        sink.flush().expect("flush observations");
+    }
     let output = RunOutput {
+        study_prefixes: extra_traces.into_iter().map(Trace::into_prefix).collect(),
         start_ns,
         end_ns: args.end_ns,
         last_ns,

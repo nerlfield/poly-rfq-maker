@@ -34,6 +34,8 @@ from poly_rfq.config import AppConfig, load_config, load_credentials
 from poly_rfq.execution.rate_limit import build_requester_bot_filter
 from poly_rfq.feeds.catalog import CatalogClient, MarketCatalog
 from poly_rfq.feeds.clob_ws import ClobMarketListener, leg_book_to_snapshot_record
+from poly_rfq.feeds.health import FeedHealth, WriteQueue, fresh_book
+from poly_rfq.feeds.recovery import ContinuousJumps
 from poly_rfq.feeds.rfq_ws import CombosRFQListener, FatalAuthError
 from poly_rfq.storage.spool import RotatingJsonlSpool
 from poly_rfq.types import LegMeta, RFQRequest, RFQTrade, Settlement
@@ -46,9 +48,8 @@ class AsyncSpoolSink:
 
     def __init__(self, spool: RotatingJsonlSpool, max_queue: int = 50_000) -> None:
         self.spool = spool
-        self._q: queue.Queue[tuple[str, dict[str, Any], int | None] | None] = queue.Queue(
-            maxsize=max_queue
-        )
+        self._q = WriteQueue(maxsize=max_queue)
+        self.write_errors = 0
         self.dropped_queue_full: int = 0
         self._thread = threading.Thread(target=self._worker, name="spool-writer", daemon=True)
         self._thread.start()
@@ -115,11 +116,20 @@ class AsyncSpoolSink:
                 else:
                     self.spool.write(table, rec, ts_ns=ts_ns)
             except Exception as exc:
+                self.write_errors += 1
                 log.error("Spool write failed for table=%s: %s", table, exc)
 
             if time.monotonic() - last_rotate_check >= 2.0:
                 self.spool.close_stale_handles()
                 last_rotate_check = time.monotonic()
+
+    def queue_metrics(self) -> dict[str, int | float]:
+        return {
+            "write_depth": self.queue_size(),
+            "oldest_write_ms": round(self._q.oldest_ms(), 3),
+            "write_queue_drops": self.dropped_queue_full,
+            "write_errors": self.write_errors,
+        }
 
     def queue_size(self) -> int:
         return self._q.qsize()
@@ -264,11 +274,44 @@ async def run_listener(
 
     # Keep CLOB L2 books hot in memory without dumping raw CLOB ticks to disk;
     # snapshots are persisted strictly on demand (rfq_arrival, rfq_trade, market_resolved, settlement).
+    health = FeedHealth(session_id)
+    jumps = ContinuousJumps()
+
+    def record_gap(kind: str, now_ns: int, reason: str, positions: tuple[str, ...] = ()) -> None:
+        sink.enqueue(
+            "feed_gaps",
+            {
+                "kind": kind,
+                "recv_ts_ns": now_ns,
+                "reason": reason,
+                "session_id": session_id,
+                "leg_position_ids_json": json.dumps(positions),
+            },
+            ts_ns=now_ns,
+        )
+
+    # A subscription eviction triggered by an RFQ happens before that RFQ's
+    # decision, even though the local wall clock is already slightly later.
+    subscription_cut_ns: int | None = None
+
+    def on_book_gap(positions: tuple[str, ...], now_ns: int, reason: str) -> None:
+        jumps.invalidate(positions)
+        now_ns = subscription_cut_ns or now_ns
+        record_gap("book", now_ns, reason, positions)
+        # If the other token is still healthy, restore that independently sourced
+        # view AFTER the gap. Preserve its true depth time for the 15s age test.
+        for pid in positions:
+            _emit_on_demand_snapshot(pid, now_ns, trigger="gap_fallback")
+
+    record_gap("session", time.time_ns(), "capture_start")
     clob_listener = ClobMarketListener(
         cfg.feeds,
         catalog,
+        health=health,
         on_raw_message=None,
         on_market_resolved=on_clob_market_resolved,
+        on_book_update=jumps.update,
+        on_book_gap=on_book_gap,
     )
     clob_listener_ref.append(clob_listener)
 
@@ -276,6 +319,19 @@ async def run_listener(
 
     def on_rfq_request(req: RFQRequest) -> None:
         catalog.register_combo(req.condition_id, req.leg_position_ids)
+        # Resolve desired subscriptions before freezing the request's inputs. LRU
+        # evictions must not occur halfway through a multi-leg snapshot.
+        nonlocal subscription_cut_ns
+        subscription_cut_ns = req.recv_ts_ns
+        try:
+            clob_listener.request_subscribe_position_ids(req.leg_position_ids)
+        finally:
+            subscription_cut_ns = None
+        jump, complete = jumps.ticket(req.leg_position_ids, req.recv_ts_ns)
+        checked = {p: clob_listener.quote_book(p, req.recv_ts_ns)[1] for p in req.leg_position_ids}
+        ws_healthy = bool(checked) and all(
+            b and b.ws_verified_ns == req.recv_ts_ns for b in checked.values()
+        )
         sink.enqueue(
             "rfq_requests",
             {
@@ -290,6 +346,9 @@ async def run_listener(
                 "size_unit": req.size_unit,
                 "requested_value_e6": req.requested_value_e6,
                 "n_legs": len(req.leg_position_ids),
+                "observed_jump_3m": jump,
+                "jump_history_complete": complete,
+                "ws_healthy": ws_healthy,
                 "submission_deadline_ms": req.submission_deadline_ms,
                 "exchange_ts_ms": req.exchange_ts_ms,
                 "recv_ts_ns": req.recv_ts_ns,
@@ -300,6 +359,7 @@ async def run_listener(
         )
 
         missing_pids: list[str] = []
+        all_fresh = bool(req.leg_position_ids)
         for idx, pid in enumerate(req.leg_position_ids):
             meta = catalog.get_leg(pid)
             if meta is None:
@@ -351,19 +411,19 @@ async def run_listener(
                     },
                     ts_ns=req.recv_ts_ns,
                 )
-                clob_listener.request_subscribe_position_ids([pid])
 
             # Emit exact point-in-time leg snapshot at RFQ arrival if book exists
-            book = clob_listener.get_leg_book(pid)
+            book = checked[pid]
+            all_fresh = all_fresh and meta is not None and fresh_book(book, req.recv_ts_ns)
             if book is not None:
                 snap = leg_book_to_snapshot_record(
                     book, now_ns=req.recv_ts_ns, trigger="rfq_arrival"
                 )
                 sink.enqueue("leg_snapshots", snap, ts_ns=req.recv_ts_ns)
 
+        health.request(req.submission_deadline_ms, req.recv_ts_ns, all_fresh)
         if missing_pids:
-            with contextlib.suppress(asyncio.QueueFull):
-                resolve_queue.put_nowait(tuple(missing_pids))
+            health.resolve(resolve_queue, tuple(missing_pids))
 
     def on_rfq_trade(tr: RFQTrade) -> None:
         catalog.register_combo(tr.condition_id, tr.leg_position_ids, priority=True)
@@ -394,8 +454,7 @@ async def run_listener(
             # On-demand point-in-time leg book snapshot aligned with confirmed RFQ_TRADE clearing
             _emit_on_demand_snapshot(pid, tr.recv_ts_ns, trigger="rfq_trade")
         if missing_trade_pids:
-            with contextlib.suppress(asyncio.QueueFull):
-                resolve_queue.put_nowait(tuple(missing_trade_pids))
+            health.resolve(resolve_queue, tuple(missing_trade_pids))
 
     bot_filter = build_requester_bot_filter(cfg.feeds, data_dir)
     if bot_filter is not None:
@@ -414,8 +473,10 @@ async def run_listener(
         creds,
         session_id=session_id,
         on_rfq_request=on_rfq_request,
+        on_gap=lambda now: record_gap("rfq", now, "last_socket_lost"),
         on_rfq_trade=on_rfq_trade,
         on_raw_message=on_raw,
+        health=health,
         bot_filter=bot_filter,
     )
 
@@ -515,7 +576,7 @@ async def run_listener(
             now_ns = time.time_ns()
             if bot_filter is not None:
                 bot_filter.flush_if_dirty(now_s=now_ns / 1e9)
-            stale = clob_listener.count_stale_legs(now_ns)
+            stale = clob_listener.count_stale_legs(now_ns, stale_ms=15_000.0)
             backlog = sum(1 for _ in (Path(data_dir) / "_live").glob("*/*.jsonl"))
             log.info(
                 "TELEMETRY rss_mb=%.1f rfq_conns=%d rfq_tot=%d (%.2f/s) bot_drop=%d bot_bans=%d "
@@ -547,6 +608,27 @@ async def run_listener(
             await asyncio.sleep(duration_s)
             _request_stop()
 
+    def health_counters() -> dict[str, Any]:
+        return {
+            **sink.queue_metrics(),
+            "disk_drops": spool.records_dropped_low_disk,
+            "book_invalidations": clob_listener.book_invalidations,
+            "ignored_before_snapshot": clob_listener.ignored_before_snapshot,
+            "rss_mb": round(_rss_mb(), 1),
+            "resolve_depth": resolve_queue.qsize(),
+            "rfq_reconnects": rfq_listener.reconnects,
+            "clob_reconnects": clob_listener.reconnects,
+            "rfq_trades": rfq_listener.trades_received,
+            "clob_frames": clob_listener.frames_received,
+            "clob_shards": clob_listener.active_shard_count,
+            "bot_dropped": rfq_listener.rfq_dropped_bot,
+        }
+
+    monitor_stop = asyncio.Event()
+    monitor_path = Path(data_dir) / "diagnostics" / f"{session_id}.jsonl"
+    monitor = asyncio.create_task(
+        health.monitor(monitor_stop, monitor_path, cfg.feeds, health_counters), name="feed-health"
+    )
     tasks = [
         asyncio.create_task(rfq_listener.run(), name="rfq-ws"),
         asyncio.create_task(clob_listener.run(), name="clob-ws"),
@@ -571,6 +653,8 @@ async def run_listener(
             bot_filter.save()
         await catalog_client.close()
         sink.close()
+        monitor_stop.set()
+        await monitor
         log.info(
             "Listener stopped cleanly. total_rfqs=%d bot_dropped=%d active_bans=%d "
             "total_trades=%d total_clob_frames=%d spool_rows=%d",
@@ -599,8 +683,16 @@ def main() -> None:
         action="store_true",
         help="Disable per-requester RPS anti-bot filter (default: enabled per config).",
     )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        help="Read-only v2: start a NEW journal in this directory; skip legacy spool",
+    )
     parser.add_argument("--log-level", default="INFO", help="Logging level.")
+    parser.add_argument("--decision-only", action="store_true",help="Journal: keep scalar book and continuous jump features at RFQ time, not between-request depth events")
     args = parser.parse_args()
+    if args.decision_only and not args.journal:
+        parser.error("--decision-only requires --journal")
 
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
@@ -611,6 +703,17 @@ def main() -> None:
     cfg = load_config(args.config)
     if args.disable_bot_filter:
         cfg.feeds.bot_filter_enabled = False
+    if args.journal is not None:
+        if args.data_dir:
+            parser.error("--data-dir is legacy-only")
+        from poly_rfq.feeds.collector import run_capture
+
+        asyncio.run(
+            run_capture(
+                cfg, load_credentials(args.env), args.journal, duration_s=args.duration_seconds,decision_only=args.decision_only
+            )
+        )
+        return
     data_dir = args.data_dir or cfg.storage.data_dir
     asyncio.run(run_listener(cfg, args.env, data_dir, duration_s=args.duration_seconds))
 

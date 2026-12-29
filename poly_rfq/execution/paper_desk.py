@@ -28,7 +28,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from poly_rfq.config import AppConfig
+from poly_rfq.config import DESK_BOOK_AGE_MS, AppConfig
+from poly_rfq.feeds.health import WriteQueue
 from poly_rfq.fixed_point import (
     SCALE,
     ceil_div,
@@ -474,9 +475,8 @@ class AsyncHourlyLogSink:
 
     def __init__(self, logger: HourlyParquetLogger, max_queue: int = 20_000) -> None:
         self.logger = logger
-        self._q: queue.Queue[tuple[str, dict[str, Any], int | None] | None] = queue.Queue(
-            maxsize=max_queue
-        )
+        self._q = WriteQueue(maxsize=max_queue)
+        self.write_errors = 0
         self.dropped_queue_full: int = 0
         self._thread = threading.Thread(target=self._worker, name="hourly-jsonl-writer", daemon=True)
         self._thread.start()
@@ -486,6 +486,12 @@ class AsyncHourlyLogSink:
             self._q.put_nowait((stream, record, ts_ns))
         except queue.Full:
             self.dropped_queue_full += 1
+
+    def queue_metrics(self) -> dict[str, int | float]:
+        return {
+            "write_depth": self.queue_size(), "oldest_write_ms": round(self._q.oldest_ms(), 3),
+            "write_queue_drops": self.dropped_queue_full, "write_errors": self.write_errors,
+        }
 
     def queue_size(self) -> int:
         return self._q.qsize()
@@ -507,6 +513,7 @@ class AsyncHourlyLogSink:
             try:
                 self.logger.write(stream, rec, ts_ns=ts_ns)
             except Exception as exc:
+                self.write_errors += 1
                 log.error("Async hourly log write failed for stream=%s: %s", stream, exc)
             now_m = time.monotonic()
             if now_m - last_flush >= 2.0:
@@ -544,6 +551,7 @@ class TrackedPendingQuote:
     l_map: dict[str, float]
     m_map: dict[str, float]
     explanation: str
+    confirmation_uncertain: bool = False
 
 
 @dataclass(slots=True)
@@ -669,6 +677,7 @@ class StrategyTracker:
         enforce_deadline: bool | None = None,
         quote_ttl_s: float = 25.0,
         pre_kickoff_cutoff_s: float = 0.0,
+        expiry_buffer_s: float = 0.0,
         pending_reserve_weight: float = 0.15,
         base_edge: float = 0.015,
         cross_game_base_edge: float | None = 0.0075,
@@ -678,7 +687,9 @@ class StrategyTracker:
         max_match_risk: float = 3_000.0,
         max_port_locked: float = 50_000.0,
         max_single_coll: float = 500.0,
+        max_parlay_coll: int | None = None,
         is_primary: bool = False,
+        require_ws_health: bool = False,
     ) -> None:
         self.name = name
         self.mode = mode
@@ -691,6 +702,7 @@ class StrategyTracker:
             bool(enforce_deadline) if enforce_deadline is not None else (self.latency_guard_ns > 0)
         )
         self.quote_ttl_ns = int(quote_ttl_s * 1_000_000_000)
+        self.expiry_buffer_ns = max(0, int(expiry_buffer_s * 1e9))
         self.pre_kickoff_cutoff_ms = max(0, int(pre_kickoff_cutoff_s * 1000))
         self.pending_reserve_weight = float(pending_reserve_weight)
         self.base_edge = float(base_edge)
@@ -703,7 +715,11 @@ class StrategyTracker:
         self.max_match_risk = max_match_risk
         self.max_port_locked = max_port_locked
         self.max_single_coll = max_single_coll
+        if max_parlay_coll is not None and (type(max_parlay_coll) is not int or max_parlay_coll <= 0):
+            raise ValueError("Expected a positive whole-dollar parlay limit")
+        self.max_parlay_coll = max_parlay_coll
         self.is_primary = is_primary
+        self.require_ws_health = require_ws_health
 
         self.cash: float = initial_cash
         self.realized_pnl: float = 0.0
@@ -768,6 +784,16 @@ class StrategyTracker:
         self._record_reject(reason)
         return {"accepted": False, "reason": reason, "fair_p": 0.0}
 
+    def mark_confirmation_gap(self, now_ns: int) -> int:
+        """Keep collateral reserved: a later confirmation can still resolve the offer."""
+        self.expire_pending(now_ns)
+        marked = 0
+        for offer in self.pending.values():
+            if offer.created_ts_ns <= now_ns and not offer.confirmation_uncertain:
+                offer.confirmation_uncertain = True
+                marked += 1
+        return marked
+
     def expire_pending(self, now_ns: int) -> list[TrackedPendingQuote]:
         if not self.pending or (self._next_expire_ns and now_ns < self._next_expire_ns):
             return []
@@ -781,6 +807,8 @@ class StrategyTracker:
                 break
             self._remove_pending(qid)
             self.counts["expired"] += 1
+            if pq.confirmation_uncertain:
+                self.counts["uncertain_expired"] = self.counts.get("uncertain_expired", 0) + 1
             expired.append(pq)
         if not self.pending:
             self._next_expire_ns = 0
@@ -877,6 +905,16 @@ class StrategyTracker:
                 self._record_reject("INVALID_OR_DUPLICATE_RFQ")
                 return {"accepted": False, "reason": "INVALID_OR_DUPLICATE_RFQ", "fair_p": 0.0}
 
+        if self.require_ws_health or rfq.ws_healthy is not None:
+            for pid in legs_ids:
+                b = leg_books.get(pid)
+                if rfq.ws_healthy is not True or b is None or b.ws_verified_ns != now_ns:
+                    self._record_reject("UNHEALTHY_LEG_WS")
+                    return {"accepted": False, "reason": "UNHEALTHY_LEG_WS", "fair_p": 0.0}
+                if not 0 < b.recv_ts_ns <= now_ns or b.observed_ts_ns > now_ns or now_ns - b.recv_ts_ns > DESK_BOOK_AGE_MS * 1_000_000:
+                    self._record_reject("STALE_LEG")
+                    return {"accepted": False, "reason": "STALE_LEG", "fair_p": 0.0}
+
         # 1. Causal in-play / pre-kickoff / jump-velocity toxicity guard
         # Gamma's `live` flag lags kickoff, and `endDate` can sit +6h/+7d past start.
         # Block any explicitly live leg, any sports leg with unknown kickoff (end_ts_ms <= 0),
@@ -903,7 +941,19 @@ class StrategyTracker:
             ):
                 self._record_reject("PRE_KICKOFF_CUTOFF")
                 return {"accepted": False, "reason": "PRE_KICKOFF_CUTOFF", "fair_p": 0.0}
-            max_j = max(trailing_jumps, default=0.0)
+            if self.expiry_buffer_ns and any(
+                m.category == "sports"
+                and now_ns + self.quote_ttl_ns + self.expiry_buffer_ns > m.end_ts_ms * 1_000_000
+                for m in legs_meta
+            ):
+                self._record_reject("PRE_KICKOFF_CUTOFF")
+                return {"accepted": False, "reason": "PRE_KICKOFF_CUTOFF", "fair_p": 0.0}
+            if self.max_trailing_jump > 0.0 and rfq.jump_history_complete is False:
+                self._record_reject("INCOMPLETE_JUMP_HISTORY")
+                return {"accepted": False, "reason": "INCOMPLETE_JUMP_HISTORY", "fair_p": 0.0}
+            max_j = rfq.observed_jump_3m
+            if max_j is None:
+                max_j = max(trailing_jumps, default=0.0)
             if self.max_trailing_jump > 0.0 and max_j >= self.max_trailing_jump - 1e-12:
                 self._record_reject("FAST_JUMP_TOXICITY")
                 return {
@@ -1025,7 +1075,19 @@ class StrategyTracker:
             for mk in mkeys
         )
         max_coll = max(0.0, min(self.max_single_coll, free_cash, rem_port, rem_leg, rem_mk))
-        max_size_e6 = float_to_e6(max_coll, "floor") * SCALE // unit_cost_e6
+        budget_e6 = float_to_e6(max_coll, "floor")
+        if self.max_parlay_coll is not None:
+            # Gross by exact leg set, across both directions and all requesters.
+            # Derive from actual reservations/fills, including after checkpoint restore.
+            key = frozenset(legs_ids)
+            used_e6 = sum(
+                float_to_e6(item.coll)
+                for group in (self.pending.values(), self.open_fills)
+                for item in group
+                if len(item.leg_ids) == len(legs_ids) and frozenset(item.leg_ids) == key
+            )
+            budget_e6 = min(budget_e6, max(0, self.max_parlay_coll * SCALE - used_e6))
+        max_size_e6 = budget_e6 * SCALE // unit_cost_e6
         if max_size_e6 < 5 * SCALE:
             self.risk_actions["risk_rejected"] += 1
             self._record_reject("RISK_OR_CAPITAL_LIMIT")
@@ -1047,6 +1109,13 @@ class StrategyTracker:
 
         # 5. Optional submission deadline check (disabled by default in location-agnostic paper/replay mode).
         ready_ns = max(now_ns, clock_ns()) if clock_ns is not None else now_ns
+        if self.reject_live_toxicity and self.expiry_buffer_ns and ready_ns != now_ns and any(
+            m.category == "sports"
+            and ready_ns + self.quote_ttl_ns + self.expiry_buffer_ns > m.end_ts_ms * 1_000_000
+            for m in legs_meta
+        ):
+            self._record_reject("PRE_KICKOFF_CUTOFF")
+            return {"accepted": False, "reason": "PRE_KICKOFF_CUTOFF", "fair_p": 0.0}
         if self.enforce_deadline and not rfq.can_submit(ready_ns, self.latency_guard_ns):
             return deadline_miss(ready_ns)
         if adj_widen > 0.001:
@@ -1548,6 +1617,8 @@ class StrategyTracker:
         self.cum_realized_peak = float(data.get("cum_realized_peak", 0.0))
         self.max_downswing = float(data.get("max_downswing", 0.0))
         self.max_upswing = float(data.get("max_upswing", 0.0))
+        if "uncertain_expired" in (data.get("counts") or {}):
+            self.counts["uncertain_expired"] = 0
         for k in self.counts:
             if k in (data.get("counts") or {}):
                 self.counts[k] = int(data["counts"][k])

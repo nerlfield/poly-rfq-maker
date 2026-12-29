@@ -2,6 +2,7 @@
 name = "rust_replay"
 version = "0.1.0"
 edition = "2021"
+default-run = "rust_replay"
 
 [dependencies]
 arrow = { version = "53", default-features = false, features = ["prettyprint"] }
@@ -19,3 +20,12 @@ sha2 = "0.10"
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+
+# Keep the historical binary's JSON float behavior unchanged unless opted in.
+[features]
+journal-audit = ["serde_json/float_roundtrip", "indexmap/serde"]
+
+[[bin]]
+name = "journal_audit"
+path = "src/journal_audit.rs"
+required-features = ["journal-audit"]

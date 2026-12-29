@@ -31,16 +31,17 @@ from poly_rfq.feeds.clob_ws import mirror_leg_book
 from poly_rfq.feeds.rfq_ws import BoundedLRU
 from poly_rfq.pricing.correlation import _JumpWindow
 from poly_rfq.pricing.leg_fair import _is_valid_prob, bounded_book_mid
-from poly_rfq.pricing.physics import Soccer4DCalibrator
-from poly_rfq.types import LegBook, LegMeta, RFQRequest, RFQTrade, Settlement
+from poly_rfq.pricing.physics import Soccer4DCalibrator, extract_match_key
+from poly_rfq.types import FeedGap, LegBook, LegMeta, RFQRequest, RFQTrade, Settlement
 
-DeskEvent = tuple[int, Settlement | LegMeta | LegBook | RFQRequest | RFQTrade]
+DeskEvent = tuple[int, Settlement | LegMeta | FeedGap | LegBook | RFQRequest | RFQTrade]
 DecisionCallback = Callable[[RFQRequest, dict[str, Any]], None]
 
 # The order also breaks ties. Arrival snapshots precede the RFQ that triggered them.
 _TABLES = {
     "settlements": Settlement,
     "leg_metadata": LegMeta,
+    "feed_gaps": FeedGap,
     "leg_snapshots": LegBook,
     "rfq_requests": RFQRequest,
     "rfq_trades": RFQTrade,
@@ -103,10 +104,14 @@ _TABLE_COLUMNS: dict[str, list[str]] = {
         "size_unit",
         "requested_value_e6",
         "submission_deadline_ms",
+        "observed_jump_3m",
+        "jump_history_complete",
+        "ws_healthy",
     ],
     "leg_snapshots": [
         "recv_ts_ns",
         "write_ts_ns",
+        "ws_verified_ns",
         "trigger",
         "leg_position_id",
         "best_bid",
@@ -214,7 +219,10 @@ def _part_events(
         data = data.sort_by([("available_ns", "ascending")])
 
     avail = data["available_ns"].to_pylist()
-    if table == "rfq_requests":
+    if table == "feed_gaps":
+        for row in data.to_pylist():
+            yield row["recv_ts_ns"], priority, FeedGap(row["kind"], _parse_str_tuple(row["leg_position_ids_json"]))
+    elif table == "rfq_requests":
         parse_legs = _parse_str_tuple
         req_cls = RFQRequest
         c_req_pub = (
@@ -222,7 +230,10 @@ def _part_events(
             if "requestor_public_id" in data.column_names
             else [""] * len(avail)
         )
-        for av, rid, req_pub, cond, legs_s, dirc, side, unit, val, dl, recv in zip(
+        def optional_column(name):
+            return data[name].to_pylist() if name in data.column_names else [None] * len(avail)
+
+        for av, rid, req_pub, cond, legs_s, dirc, side, unit, val, dl, recv, jump, complete, ws_ok in zip(
             avail,
             data["rfq_id"].to_pylist(),
             c_req_pub,
@@ -234,8 +245,13 @@ def _part_events(
             data["requested_value_e6"].to_pylist(),
             data["submission_deadline_ms"].to_pylist(),
             data["recv_ts_ns"].to_pylist(),
+            optional_column("observed_jump_3m"),
+            optional_column("jump_history_complete"),
+            optional_column("ws_healthy"),
             strict=True,
         ):
+            if (jump is None) != (complete is None) or (jump is not None and not 0 <= jump <= 1):
+                raise ValueError("Invalid observed jump fields")
             yield (
                 av,
                 priority,
@@ -251,6 +267,9 @@ def _part_events(
                     size_unit=unit,
                     requested_value_e6=val,
                     submission_deadline_ms=dl,
+                    observed_jump_3m=jump,
+                    jump_history_complete=complete,
+                    ws_healthy=ws_ok,
                     exchange_ts_ms=0,
                     recv_ts_ns=recv,
                     conn_id="",
@@ -260,7 +279,7 @@ def _part_events(
     elif table == "leg_snapshots":
         late_rank = len(_TABLES)
         book_cls = LegBook
-        for av, is_late, pid, bid, ask, v100, v250, micro, bd, ad, recv in zip(
+        for av, is_late, pid, bid, ask, v100, v250, micro, bd, ad, recv, proof, written in zip(
             avail,
             data["late"].to_pylist(),
             data["leg_position_id"].to_pylist(),
@@ -272,8 +291,12 @@ def _part_events(
             data["bid_depth_100"].to_pylist(),
             data["ask_depth_100"].to_pylist(),
             data["recv_ts_ns"].to_pylist(),
+            data["ws_verified_ns"].to_pylist() if "ws_verified_ns" in data.column_names else [None] * len(avail),
+            data["write_ts_ns"].to_pylist(),
             strict=True,
         ):
+            if proof not in (None, 0, written):
+                raise ValueError("Invalid WS verification clock")
             yield (
                 av,
                 late_rank if is_late else priority,
@@ -292,6 +315,7 @@ def _part_events(
                     exchange_ts_ms=0,
                     recv_ts_ns=recv,
                     conn_id="",
+                    ws_verified_ns=proof,
                 ),
             )
     elif table == "leg_metadata":
@@ -621,7 +645,12 @@ def _evaluate_request(
             is_live_sports = meta.category == "sports" and (
                 meta.is_live or (meta.end_ts_ms > 0 and now_ms >= meta.end_ts_ms)
             )
-            max_stale = live_stale_ns if is_live_sports else default_stale_ns
+            proof = books[pid].ws_verified_ns
+            h60 = trackers[0].require_ws_health or request.ws_healthy is not None or proof is not None
+            if h60 and (request.ws_healthy is not True or proof != now):
+                reject = "UNHEALTHY_LEG_WS"
+                break
+            max_stale = live_stale_ns if is_live_sports or not h60 else default_stale_ns
             if (now - recv_ts) > max_stale:
                 reject = "STALE_LEG"
                 break
@@ -670,6 +699,9 @@ def _evaluate_request(
                 results[0].get("_phys")
                 if idx > 0
                 and base_model
+                and tracker.mode in ("m7", "naive")
+                and tracker.expiry_buffer_ns == t0.expiry_buffer_ns
+                and tracker.pre_kickoff_cutoff_ms == t0.pre_kickoff_cutoff_ms
                 and tracker.corr_shock == 0
                 and tracker.reject_live_toxicity == t0_live
                 and tracker.max_trailing_jump == t0_jump
@@ -769,11 +801,33 @@ def replay_desk(
                 )
                 if on_decision is not None and decision is not None:
                     on_decision(event, decision)
+        elif etype is FeedGap:
+            if event.kind in ("rfq", "session"):
+                for desk in trackers:
+                    desk.mark_confirmation_gap(now)
+            if event.kind == "session":
+                books.clear()
+                book_cache.clear()
+                jumps = _ReplayJumpTracker(pricing_cfg, max_legs=250_000)
+                for cal in calibrators:
+                    cal.invalidate()
+            elif event.kind == "book":
+                affected = [catalog.get_leg(pid) for pid in event.positions]
+                matches = {extract_match_key(m) for m in affected if m is not None}
+                for cal in calibrators:
+                    cal.invalidate(None if None in affected else matches)
+                for pid in event.positions:
+                    books.pop(pid, None)
+                    book_cache.pop(pid, None)
+                    jumps._windows.pop(pid, None)
         elif etype is LegBook:
             if event.recv_ts_ns > now:
                 raise ValueError("Book receipt is in the future")
             pid = event.leg_position_id
-            if pid in resolved or (pid in books and event.recv_ts_ns <= books[pid].recv_ts_ns):
+            if pid in resolved or (pid in books and (
+                event.recv_ts_ns < books[pid].recv_ts_ns
+                or (event.recv_ts_ns == books[pid].recv_ts_ns and event.ws_verified_ns is None)
+            )):
                 continue
             _store_book(pid, event)
             comp_pid = catalog.get_complement_position_id(pid)
@@ -840,3 +894,24 @@ def replay_desk(
         )
         _check_cash(desk)
     return primary
+
+
+def replay_journal(
+    root: Path, *, through: int | None = None, archive: bool = False, on_record=None, sizing: str | None = None
+) -> dict:
+    """Replay the exact journal-desk state machine without a persistent consumer."""
+    from poly_rfq.execution.journal_desk import JournalDesk
+    from poly_rfq.execution.s0 import paper_spec
+    from poly_rfq.storage import journal
+
+    root = Path(root).resolve(strict=True)
+    info = journal.status(root)
+    end = info["high"] if through is None else through
+    if not 1 <= end <= info["high"]:
+        raise ValueError("Replay needs a committed contiguous prefix")
+    engine = JournalDesk(info["id"], paper_spec(sizing))
+    for event in journal.read(root, through=end, archive=archive, readonly=True):
+        row = engine.apply_event(event)
+        if row is not None and on_record is not None:
+            on_record(row)
+    return engine.report()

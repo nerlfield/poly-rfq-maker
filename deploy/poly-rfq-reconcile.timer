@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify S0-H60 against archived events every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -13,6 +13,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -159,9 +160,7 @@ _TENNIS_SHIFT_MIN_MS = int(5.5 * 86_400_000)
 _TENNIS_SHIFT_MAX_MS = int(8.5 * 86_400_000)
 
 
-def _compute_causal_kickoff_ms(
-    market: dict[str, Any], ev0: dict[str, Any], category: str
-) -> int:
+def _compute_causal_kickoff_ms(market: dict[str, Any], ev0: dict[str, Any], category: str) -> int:
     """Resolve causal match kickoff time for sports legs (Gamma's `endDate` is +6h esports / +7d tennis)."""
     end_date_ms = _parse_iso_ms(market.get("endDate") or ev0.get("endDate"))
     if category != "sports":
@@ -641,7 +640,8 @@ def extract_clob_resolution(event: dict[str, Any]) -> dict[str, float]:
         and re.fullmatch(
             r"[^,]+:\s*0\.50*\s*,\s*[^,]+:\s*0\.50*",
             str(event.get("winning_outcome") or "").strip(),
-        ) is not None
+        )
+        is not None
     )
     if not split and (not winning_id or winning_id not in assets_ids):
         return {}
@@ -743,9 +743,16 @@ class CatalogClient:
                     if existing is not None:
                         # Merge richer tags from combo-markets while preserving Gamma clob_token_id/event_id
                         merged_tags = tuple(sorted(set(existing.tags) | set(meta.tags)))
-                        existing.tags = merged_tags
-                        if existing.category == "other" and meta.category != "other":
-                            existing.category = meta.category
+                        category = (
+                            meta.category if existing.category == "other" else existing.category
+                        )
+                        if merged_tags != existing.tags or category != existing.category:
+                            updated = replace(existing, tags=merged_tags, category=category)
+                            self.catalog.upsert_leg(
+                                updated, self.catalog.get_clob_token_id(updated.leg_position_id)
+                            )
+                            if self.on_leg_metadata:
+                                self.on_leg_metadata(updated, now_ns)
                         continue
                     self.catalog.upsert_leg(meta, clob_token_id=clob_id)
                     discovered.append((meta, clob_id))

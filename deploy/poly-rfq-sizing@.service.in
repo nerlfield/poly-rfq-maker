@@ -1,0 +1,26 @@
+[Unit]
+Description=Simulated S0-H60 %i (local journal, separate ledger)
+[Service]
+WorkingDirectory=@BUILD@
+ExecStartPre=/usr/bin/sha256sum --quiet -c sources.sha256
+ExecStart=@ROOT@/.venv/bin/python -B scripts/sizing_paper.py follow %i --repo @ROOT@
+Restart=always
+RestartSec=30s
+TimeoutStopSec=90s
+Nice=8
+CPUWeight=40
+IOWeight=30
+MemoryMax=1600M
+UMask=0077
+NoNewPrivileges=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@ROOT@/data/sizing-v1/%i
+InaccessiblePaths=-@ROOT@/.env -@ROOT@/.env.clob
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+UnsetEnvironment=PYTHONPATH
+[Install]
+WantedBy=default.target

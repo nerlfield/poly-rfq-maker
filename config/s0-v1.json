@@ -1,0 +1,23 @@
+{
+  "version": "s0-v1",
+  "mode": "m7",
+  "execution": "price-match",
+  "enforce_deadline": false,
+  "reject_live_toxicity": true,
+  "reject_unmodeled_se": true,
+  "base_edge": 0.015,
+  "cross_game_base_edge": 0.0075,
+  "same_game_corr_charge": 0.012,
+  "quote_ttl_s": 25,
+  "expiry_buffer_s": 1800,
+  "jump_window_s": 180,
+  "max_trailing_jump": 0.04,
+  "max_leg_spread": 0.25,
+  "min_shares": 5,
+  "pending_reserve_weight": 0.15,
+  "initial_cash": 50000.0,
+  "max_port_locked": 50000,
+  "max_match_risk": 3000,
+  "max_leg_risk": 1500,
+  "max_single_coll": 500
+}

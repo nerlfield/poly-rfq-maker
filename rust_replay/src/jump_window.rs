@@ -164,6 +164,10 @@ impl ReplayJumpTracker {
         }
     }
 
+    pub fn invalidate(&mut self, pid: &str) {
+        self.windows.remove(pid);
+    }
+
     pub fn update(&mut self, pid: &str, prob: f64, ts_ns: i64) {
         if !prob.is_finite() || prob <= 0.0 || prob >= 1.0 || ts_ns <= 0 {
             return;

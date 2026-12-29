@@ -1241,6 +1241,7 @@ def _write_leg_snapshots_daily_parquet(
                 pa.array(mid_arr, type=pa.float64()),
                 pa.array(np.full(n, 0.01, dtype=np.float64), type=pa.float64()),
                 pa.array(np.zeros(n, dtype=np.float64), type=pa.float64()),
+                pa.nulls(n, type=pa.int64()),  # No socket-health evidence for historical candles.
                 pa.array([trigger_label] * n, type=pa.string()),
                 pa.array(ts_ms_arr, type=pa.int64()),
                 pa.array(ts_ns_arr, type=pa.int64()),

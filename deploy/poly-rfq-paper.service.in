@@ -1,0 +1,29 @@
+[Unit]
+Description=Simulated S0-H60 desk (local journal only)
+After=poly-rfq-capture.service
+RequiresMountsFor=@ROOT@
+[Service]
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/.venv/bin/python -B data/experiments/ops/scripts/continuous_paper.py @ROOT@ data/experiments/pinned
+Restart=always
+RestartSec=10s
+TimeoutStopSec=90
+UMask=0077
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@ROOT@/data/experiments @ROOT@/data/v2-continuous/runs
+ReadOnlyPaths=@ROOT@/data/experiments/builds
+InaccessiblePaths=-@ROOT@/.env.clob -@ROOT@/.env
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+Environment=PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+[Install]
+WantedBy=multi-user.target

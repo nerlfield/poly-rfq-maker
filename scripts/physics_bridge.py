@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ def _make_book(arr: list[Any]) -> LegBook:
         tick_size=0.01,
         exchange_ts_ms=0,
         recv_ts_ns=int(arr[8]),
+        ws_verified_ns=arr[9] if len(arr) > 9 else None,
         conn_id="",
     )
 
@@ -80,6 +82,10 @@ def main() -> None:
     catalog = MarketCatalog(max_legs=250_000)
     calibrators: dict[int, Soccer4DCalibrator] = {}
     books: dict[str, LegBook] = {}
+    ticket: dict[str, LegMeta] | None = None
+
+    def ticket_legs(key):
+        return [m for m in ticket.values() if extract_match_key(m) == key]
 
     def _evict_meta(pids: list[str]) -> None:
         for old_pid in pids:
@@ -114,7 +120,35 @@ def main() -> None:
         if req.get("evict_meta"):
             _evict_meta(req["evict_meta"])
 
-        if op == "meta":
+        if op == "gap":
+            ids = req["pids"]
+            if ids is None:
+                books.clear()
+                calibrators.clear()
+            else:
+                affected = [catalog.get_leg(pid) for pid in ids]
+                matches = {extract_match_key(m) for m in affected if m is not None}
+                for cal in calibrators.values():
+                    cal.invalidate(None if None in affected else matches)
+                for pid in ids:
+                    books.pop(pid, None)
+            stdout.write("{}\n")
+            stdout.flush()
+
+        elif op == "ticket":
+            # Journal audit: preserve observed sibling order, never reuse a prior fit.
+            books.clear()
+            calibrators.clear()
+            ticket = {}
+            labels = []
+            for item in req["legs"]:
+                meta = LegMeta(**{**item, "tags": tuple(item["tags"])})
+                ticket[meta.leg_position_id] = meta
+                labels.append((extract_match_key(meta), parse_sport_from_meta(meta)))
+            stdout.write(dumps(labels, separators=(",", ":")) + "\n")
+            stdout.flush()
+
+        elif op == "meta":
             meta = _make_meta(req["leg"])
             catalog.upsert_leg(meta)
             mk = extract_match_key(meta)
@@ -138,7 +172,8 @@ def main() -> None:
                 else:
                     books[b[0]] = _make_book(b)
 
-            metas = [catalog.get_leg(pid) for pid in req["leg_ids"]]
+            lookup = ticket.get if ticket is not None else catalog.get_leg
+            metas = [lookup(pid) for pid in req["leg_ids"]]
             if any(m is None for m in metas):
                 stdout.write('{"err":"missing_meta"}\n')
                 stdout.flush()
@@ -157,7 +192,7 @@ def main() -> None:
                     metas,  # type: ignore[arg-type]
                     probs,
                     calibrator=cal,
-                    match_legs_provider=catalog.get_legs_for_match,
+                    match_legs_provider=ticket_legs if ticket is not None else catalog.get_legs_for_match,
                     leg_books=books,
                     now_ns=int(req["now_ns"]),
                     corr_shock=float(req["shock"]),
@@ -173,12 +208,14 @@ def main() -> None:
                 dumps(
                     {
                         "fair_p": float(phys.fair_prob),
+                        "fair_bits": struct.unpack("<Q", struct.pack("<d", phys.fair_prob))[0],
                         "ind_p": float(phys.independent_prob),
                         "rho": float(phys.max_abs_rho),
                         "contra": bool(phys.has_contradiction),
                         "unmod": bool(phys.has_unmodeled_se),
                         "has_se": bool(phys.has_same_game),
                         "tags": "+".join(phys.model_tags),
+                        "diagnostics": phys.study_diagnostics,
                         "corr_b64": corr_b64,
                     },
                     separators=(",", ":"),
@@ -220,7 +257,8 @@ def main() -> None:
                     compute_sensitivities=False,
                 )
             mark = None if phys.has_unmodeled_se else float(phys.fair_prob)
-            stdout.write(dumps({"mark": mark}, separators=(",", ":")) + "\n")
+            bits = None if mark is None else struct.unpack("<Q", struct.pack("<d", mark))[0]
+            stdout.write(dumps({"mark": mark, "bits": bits}, separators=(",", ":")) + "\n")
             stdout.flush()
 
         elif op == "quit":
